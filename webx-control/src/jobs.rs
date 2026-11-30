@@ -12,7 +12,7 @@
 //!
 //! The clock is this process's, so workers' clocks do not matter. Rows come back in the shape Strapi gives
 //! them (camelCase, ISO times), with the fields the queue does not need to look at kept in one JSON document.
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -101,9 +101,9 @@ const COLS: &str = "id, document_id, tenant_key, owner_email, run_state, priorit
     lease_token, lease_owner, lease_expires_ms, heartbeat_ms, attempts, crash_count, crash_seq, checkpoint_seq, event_seq, \
     cancel_req_ms, pause_req_ms, started_ms, finished_ms, data";
 
-fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let ms = |i: usize| -> rusqlite::Result<Value> { Ok(r.get::<_, Option<i64>>(i)?.map(|m| Value::String(iso(m))).unwrap_or(Value::Null)) };
-    let txt = |i: usize| -> rusqlite::Result<Value> { Ok(r.get::<_, Option<String>>(i)?.map(Value::String).unwrap_or(Value::Null)) };
+fn row_json(r: &crate::db::Row) -> crate::db::Result<Value> {
+    let ms = |i: usize| -> crate::db::Result<Value> { Ok(r.get::<_, Option<i64>>(i)?.map(|m| Value::String(iso(m))).unwrap_or(Value::Null)) };
+    let txt = |i: usize| -> crate::db::Result<Value> { Ok(r.get::<_, Option<String>>(i)?.map(Value::String).unwrap_or(Value::Null)) };
     let mut data = match serde_json::from_str::<Value>(&r.get::<_, String>(23)?) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
@@ -181,7 +181,7 @@ pub fn create(conn: &Connection, v: &Value, now: i64) -> Result<Value, String> {
     conn.execute(
         "INSERT INTO agent_jobs(document_id, tenant_key, owner_email, run_state, priority, not_before_ms, created_ms, updated_ms, data)
          VALUES (?1,?2,?3,'queued',?4,?5,?6,?6,?7)",
-        rusqlite::params![doc, tenant, owner, v.get("priority").and_then(Value::as_i64).unwrap_or(0), not_before, now, Value::Object(data).to_string()],
+        crate::params![doc, tenant, owner, v.get("priority").and_then(Value::as_i64).unwrap_or(0), not_before, now, Value::Object(data).to_string()],
     )
     .map_err(e)?;
     get(conn, &doc)?.ok_or_else(|| "job vanished".to_string())
@@ -198,34 +198,36 @@ pub struct Filters<'a> {
 /// Newest first.
 pub fn list(conn: &Connection, f: &Filters, page: usize, page_size: usize) -> Result<(Vec<Value>, usize), String> {
     let mut wh = vec!["1=1".to_string()];
-    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    let mut args: Vec<crate::db::Value> = Vec::new();
     for (col, val) in [("tenant_key", f.tenant), ("owner_email", f.owner), ("run_state", f.state)] {
         if let Some(v) = val {
             wh.push(format!("{col} = ?"));
-            args.push(rusqlite::types::Value::Text(v.to_string()));
+            args.push(crate::db::Value::Text(v.to_string()));
         }
     }
     if let Some(ms) = f.created_from {
         wh.push("created_ms >= ?".to_string());
-        args.push(rusqlite::types::Value::Integer(ms));
+        args.push(crate::db::Value::Integer(ms));
     }
     let w = wh.join(" AND ");
-    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM agent_jobs WHERE {w}"), rusqlite::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
-    args.push(rusqlite::types::Value::Integer(page_size as i64));
-    args.push(rusqlite::types::Value::Integer(((page - 1) * page_size) as i64));
+    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM agent_jobs WHERE {w}"), crate::db::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
+    args.push(crate::db::Value::Integer(page_size as i64));
+    args.push(crate::db::Value::Integer(((page - 1) * page_size) as i64));
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM agent_jobs WHERE {w} ORDER BY created_ms DESC, id DESC LIMIT ? OFFSET ?")).map_err(e)?;
-    let rows = st.query_map(rusqlite::params_from_iter(args.iter()), row_json).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
+    let rows = st.query_map(crate::db::params_from_iter(args.iter()), row_json).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
     Ok((rows, total as usize))
 }
 
 /// Jobs whose worker stopped heartbeating: requeue with backoff, or pause one that keeps crashing at the same
 /// point, or fail one that has been lost too many times.
 pub fn reap_expired(conn: &Connection, now: i64) -> Result<usize, String> {
-    let mut st = conn.prepare("SELECT id, lease_token, attempts, checkpoint_seq, crash_seq, crash_count FROM agent_jobs WHERE run_state='running' AND lease_expires_ms < ?1 LIMIT 50").map_err(e)?;
-    let expired: Vec<(i64, Option<String>, i64, i64, Option<i64>, i64)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+    let mut st = conn.prepare("SELECT id, lease_token, attempts, checkpoint_seq, crash_seq, crash_count, data FROM agent_jobs WHERE run_state='running' AND lease_expires_ms < ?1 LIMIT 50").map_err(e)?;
+    // id, lease token, attempts, checkpoint and crash sequence, crashes in a row, the document
+    type Expired = (i64, Option<String>, i64, i64, Option<i64>, i64, String);
+    let expired: Vec<Expired> =
+        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
     let mut reaped = 0;
-    for (id, tok, attempts, cp_seq, crash_seq, crash_count) in expired {
+    for (id, tok, attempts, cp_seq, crash_seq, crash_count, data) in expired {
         let no_progress = crash_seq == Some(cp_seq);
         let crashes = if no_progress { crash_count + 1 } else { 1 };
         let attempts = attempts + 1;
@@ -237,13 +239,17 @@ pub fn reap_expired(conn: &Connection, now: i64) -> Result<usize, String> {
         } else {
             ("queued", None, None, Some(now + RECLAIM_BASE_MS * (1i64 << (attempts - 1).min(20))), None)
         };
+        // the reason is set or cleared, and lastError set when there is one (kept, or null, when not)
+        let mut data = match serde_json::from_str::<Value>(&data) { Ok(Value::Object(m)) => m, _ => Map::new() };
+        with_reason(&mut data, reason);
+        let last = last_error.map(|l| json!(l)).or_else(|| data.get("lastError").cloned()).unwrap_or(Value::Null);
+        data.insert("lastError".into(), last);
         let n = conn
             .execute(
                 "UPDATE agent_jobs SET run_state=?1, attempts=?2, crash_count=?3, crash_seq=?4, lease_token=NULL, lease_owner=NULL, lease_expires_ms=NULL,
-                 not_before_ms=?5, finished_ms=COALESCE(?6, finished_ms), updated_ms=?7,
-                 data=json_set(CASE WHEN ?8 IS NULL THEN json_remove(data, '$.stateReason') ELSE json_set(data, '$.stateReason', ?8) END, '$.lastError', COALESCE(?9, json_extract(data, '$.lastError')))
-                 WHERE id=?10 AND run_state='running' AND lease_token IS ?11",
-                rusqlite::params![state, attempts, crashes, cp_seq, not_before, finished, now, reason, last_error, id, tok],
+                 not_before_ms=?5, finished_ms=COALESCE(?6, finished_ms), updated_ms=?7, data=?8
+                 WHERE id=?9 AND run_state='running' AND lease_token IS NOT DISTINCT FROM ?10",
+                crate::params![state, attempts, crashes, cp_seq, not_before, finished, now, Value::Object(data).to_string(), id, tok],
             )
             .map_err(e)?;
         reaped += n;
@@ -285,7 +291,7 @@ pub fn claim(conn: &Connection, worker_id: &str, limit: usize, caps: &HashMap<St
             .execute(
                 "UPDATE agent_jobs SET run_state='running', lease_owner=?1, lease_token=?2, lease_expires_ms=?3, heartbeat_ms=?4, last_slice_ms=?4,
                  started_ms=COALESCE(started_ms, ?4), updated_ms=?4 WHERE id=?5 AND run_state='queued'",
-                rusqlite::params![worker_id, tok, now + LEASE_MS, now, id],
+                crate::params![worker_id, tok, now + LEASE_MS, now, id],
             )
             .map_err(e)?;
         if n != 1 {
@@ -303,7 +309,7 @@ pub fn claim(conn: &Connection, worker_id: &str, limit: usize, caps: &HashMap<St
 /// user's requests for the worker to act on.
 pub fn heartbeat(conn: &Connection, document_id: &str, lease_token: &str, now: i64) -> Result<Option<(bool, bool)>, String> {
     let n = conn
-        .execute("UPDATE agent_jobs SET lease_expires_ms=?1, heartbeat_ms=?2, updated_ms=?2 WHERE document_id=?3 AND lease_token=?4 AND run_state='running'", rusqlite::params![now + LEASE_MS, now, document_id, lease_token])
+        .execute("UPDATE agent_jobs SET lease_expires_ms=?1, heartbeat_ms=?2, updated_ms=?2 WHERE document_id=?3 AND lease_token=?4 AND run_state='running'", crate::params![now + LEASE_MS, now, document_id, lease_token])
         .map_err(e)?;
     if n != 1 {
         return Ok(None);
@@ -317,6 +323,18 @@ fn merge_events(existing: Option<&Value>, incoming: Option<&Value>) -> Value {
     all.extend(incoming.and_then(Value::as_array).cloned().unwrap_or_default());
     let skip = all.len().saturating_sub(EVENTS_KEPT);
     Value::Array(all.split_off(skip))
+}
+
+/// A job's `stateReason`, set or (None) removed, where it stands in the document.
+fn with_reason(data: &mut Map<String, Value>, reason: Option<&str>) {
+    match reason {
+        Some(r) => {
+            data.insert("stateReason".into(), json!(r));
+        }
+        None => {
+            data.shift_remove("stateReason");
+        }
+    }
 }
 
 fn data_of(conn: &Connection, document_id: &str) -> Result<Map<String, Value>, String> {
@@ -346,7 +364,7 @@ pub fn checkpoint(conn: &Connection, document_id: &str, lease_token: &str, b: &V
         .execute(
             "UPDATE agent_jobs SET checkpoint_seq=?1, event_seq=?2, lease_expires_ms=?3, heartbeat_ms=?4, last_slice_ms=?4, updated_ms=?4, data=?5
              WHERE document_id=?6 AND lease_token=?7 AND run_state='running'",
-            rusqlite::params![i(b, "checkpointSeq"), i(b, "eventSeq"), now + LEASE_MS, now, Value::Object(data).to_string(), document_id, lease_token],
+            crate::params![i(b, "checkpointSeq"), i(b, "eventSeq"), now + LEASE_MS, now, Value::Object(data).to_string(), document_id, lease_token],
         )
         .map_err(e)?;
     Ok(n == 1)
@@ -381,10 +399,10 @@ pub fn finish(conn: &Connection, document_id: &str, lease_token: &str, b: &Value
         .execute(
             "UPDATE agent_jobs SET run_state=?1, not_before_ms=?2, lease_token=NULL, lease_owner=NULL, lease_expires_ms=NULL, heartbeat_ms=?3, last_slice_ms=?3,
              updated_ms=?3, crash_count=0, event_seq=?4, checkpoint_seq=COALESCE(?5, checkpoint_seq),
-             cancel_req_ms=CASE WHEN ?6 THEN NULL ELSE cancel_req_ms END, pause_req_ms=CASE WHEN ?6 THEN NULL ELSE pause_req_ms END,
-             finished_ms=CASE WHEN ?7 THEN ?3 ELSE finished_ms END, data=?8
+             cancel_req_ms=CASE WHEN ?6 = 1 THEN NULL ELSE cancel_req_ms END, pause_req_ms=CASE WHEN ?6 = 1 THEN NULL ELSE pause_req_ms END,
+             finished_ms=CASE WHEN ?7 = 1 THEN ?3 ELSE finished_ms END, data=?8
              WHERE document_id=?9 AND lease_token=?10 AND run_state='running'",
-            rusqlite::params![state, not_before, now, i(b, "eventSeq"), b.get("checkpointSeq").and_then(Value::as_i64), clear_requests, terminal, Value::Object(data).to_string(), document_id, lease_token],
+            crate::params![state, not_before, now, i(b, "eventSeq"), b.get("checkpointSeq").and_then(Value::as_i64), clear_requests, terminal, Value::Object(data).to_string(), document_id, lease_token],
         )
         .map_err(e)?;
     Ok(n == 1)
@@ -398,34 +416,31 @@ pub fn control(conn: &Connection, document_id: &str, action: &str, answer: Optio
     let state = cur["runState"].as_str().unwrap_or("").to_string();
     let reason = cur.get("stateReason").and_then(Value::as_str).map(str::to_string);
     let set_reason = |conn: &Connection, r: Option<&str>| -> Result<(), String> {
-        conn.execute(
-            "UPDATE agent_jobs SET data = CASE WHEN ?1 IS NULL THEN json_remove(data, '$.stateReason') ELSE json_set(data, '$.stateReason', ?1) END WHERE document_id=?2",
-            rusqlite::params![r, document_id],
-        )
-        .map(|_| ())
-        .map_err(e)
+        let mut data = data_of(conn, document_id)?;
+        with_reason(&mut data, r);
+        conn.execute("UPDATE agent_jobs SET data=?1 WHERE document_id=?2", crate::params![Value::Object(data).to_string(), document_id]).map(|_| ()).map_err(e)
     };
     let ok = match action {
         "cancel" => match state.as_str() {
             "queued" | "paused" => {
-                conn.execute("UPDATE agent_jobs SET run_state='cancelled', finished_ms=?1, not_before_ms=NULL, updated_ms=?1 WHERE document_id=?2", rusqlite::params![now, document_id]).map_err(e)?;
+                conn.execute("UPDATE agent_jobs SET run_state='cancelled', finished_ms=?1, not_before_ms=NULL, updated_ms=?1 WHERE document_id=?2", crate::params![now, document_id]).map_err(e)?;
                 set_reason(conn, Some("user"))?;
                 true
             }
-            "running" => conn.execute("UPDATE agent_jobs SET cancel_req_ms=?1, updated_ms=?1 WHERE document_id=?2 AND run_state='running'", rusqlite::params![now, document_id]).map_err(e)? == 1,
+            "running" => conn.execute("UPDATE agent_jobs SET cancel_req_ms=?1, updated_ms=?1 WHERE document_id=?2 AND run_state='running'", crate::params![now, document_id]).map_err(e)? == 1,
             _ => false,
         },
         "pause" => match state.as_str() {
             "queued" => {
-                conn.execute("UPDATE agent_jobs SET run_state='paused', updated_ms=?1 WHERE document_id=?2", rusqlite::params![now, document_id]).map_err(e)?;
+                conn.execute("UPDATE agent_jobs SET run_state='paused', updated_ms=?1 WHERE document_id=?2", crate::params![now, document_id]).map_err(e)?;
                 set_reason(conn, Some("user"))?;
                 true
             }
-            "running" => conn.execute("UPDATE agent_jobs SET pause_req_ms=?1, updated_ms=?1 WHERE document_id=?2 AND run_state='running'", rusqlite::params![now, document_id]).map_err(e)? == 1,
+            "running" => conn.execute("UPDATE agent_jobs SET pause_req_ms=?1, updated_ms=?1 WHERE document_id=?2 AND run_state='running'", crate::params![now, document_id]).map_err(e)? == 1,
             _ => false,
         },
         "resume" if state == "paused" => {
-            conn.execute("UPDATE agent_jobs SET run_state='queued', not_before_ms=NULL, pause_req_ms=NULL, crash_count=0, updated_ms=?1 WHERE document_id=?2", rusqlite::params![now, document_id]).map_err(e)?;
+            conn.execute("UPDATE agent_jobs SET run_state='queued', not_before_ms=NULL, pause_req_ms=NULL, crash_count=0, updated_ms=?1 WHERE document_id=?2", crate::params![now, document_id]).map_err(e)?;
             set_reason(conn, None)?;
             true
         }
@@ -434,7 +449,10 @@ pub fn control(conn: &Connection, document_id: &str, action: &str, answer: Optio
             let a = answer.map(str::trim).filter(|a| !a.is_empty()).ok_or("answer is required")?;
             if state == "paused" && reason.as_deref() == Some("needs_input") {
                 let a: String = a.chars().take(4000).collect();
-                conn.execute("UPDATE agent_jobs SET run_state='queued', not_before_ms=NULL, updated_ms=?1, data=json_set(json_remove(data, '$.stateReason'), '$.pendingAnswer', ?2) WHERE document_id=?3", rusqlite::params![now, a, document_id]).map_err(e)?;
+                let mut data = data_of(conn, document_id)?;
+                with_reason(&mut data, None);
+                data.insert("pendingAnswer".into(), json!(a));
+                conn.execute("UPDATE agent_jobs SET run_state='queued', not_before_ms=NULL, updated_ms=?1, data=?2 WHERE document_id=?3", crate::params![now, Value::Object(data).to_string(), document_id]).map_err(e)?;
                 true
             } else {
                 false
@@ -450,7 +468,7 @@ mod tests {
     use super::*;
     const T0: i64 = 1_800_000_000_000;
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

@@ -461,7 +461,10 @@ services:
 
   # The WebX control plane (webx-control/README.md): tenant registry, identity tokens, bookkeeping, the job queue, and the visitors'
   # runtime routes (cookie consent, search statistics, captcha, forms with encrypted personal data and files, mail, the site
-  # assistant). Optional; one Rust binary with one SQLite file on the control-data volume (back it up like the database).
+  # assistant). Optional; one Rust binary with one SQLite file on the control-data volume (back it up like the database), or, with
+  # WEBX_CONTROL_DATABASE_URL set, Postgres: the `db` service will do, in a schema of its own (webx_control) that db-backup's
+  # pg_dump covers. Moving the file there: `docker compose run --rm -e WEBX_CONTROL_DATABASE_URL=... webx-control copy-db --from
+  # /data/control.db` (DEPLOY.md, "webx-control and the Rust engine on Postgres").
   # To use it: give `webx` and `strapi` WEBX_CONTROL_URL=http://webx-control:1400 and the same WEBX_CONTROL_SERVICE_TOKEN, and build
   # public-site with PUBLIC_CONTROL_URL set to this service's public address (behind your reverse proxy, which must set
   # X-Forwarded-For: the per-address limits key on the entry it adds; WEBX_TRUSTED_PROXIES says how many proxies there are).
@@ -470,6 +473,8 @@ services:
     restart: unless-stopped
     profiles: ["control"]
     environment:
+      # empty: the SQLite file on the control-data volume; e.g. postgres://<user>:<password>@db:5432/<database> for Postgres
+      WEBX_CONTROL_DATABASE_URL: ${WEBX_CONTROL_DATABASE_URL:-}
       WEBX_CONTROL_SERVICE_TOKEN: ${WEBX_CONTROL_SERVICE_TOKEN:?set WEBX_CONTROL_SERVICE_TOKEN}
       WEBX_CONTROL_ADMIN_TOKEN: ${WEBX_CONTROL_ADMIN_TOKEN:-}
       # identity (docs/c4-identity-plan.md, steps 1 and 2; nothing calls these yet). AUTH is Studio's alone and makes people's

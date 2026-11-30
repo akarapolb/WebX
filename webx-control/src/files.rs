@@ -6,7 +6,7 @@
 //! (`iv || ciphertext || tag`), because a whistleblower's attachment is personal data too. Studio fetches it through the
 //! internal API; nothing here is public.
 use crate::pii::Pii;
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -130,7 +130,7 @@ pub fn store(conn: &Connection, p: &Pii, tenant_key: &str, collection: &str, nam
     let sealed = p.encrypt_bytes(bytes)?;
     conn.execute(
         "INSERT INTO files(document_id, tenant_key, collection, name, mime, size, sha256, data, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        rusqlite::params![doc, tenant_key, collection, name, mime, bytes.len() as i64, hex(&Sha256::digest(bytes)), sealed, now],
+        crate::params![doc, tenant_key, collection, name, mime, bytes.len() as i64, hex(&Sha256::digest(bytes)), sealed, now],
     )
     .map_err(e)?;
     Ok(json!({"documentId": doc, "name": name, "mime": mime, "size": bytes.len()}))
@@ -172,7 +172,7 @@ mod tests {
     const PDF: &[u8] = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n";
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

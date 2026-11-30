@@ -7,7 +7,7 @@
 //!
 //! Only collections named in `COLLECTIONS` exist: a collection moves here by being
 //! added to that list and switched on in Studio, one at a time.
-use rusqlite::{params_from_iter, types::Value as Sql, Connection};
+use crate::db::{params_from_iter, Connection, Dialect, Value as Sql};
 use serde_json::{json, Map, Value};
 
 pub const DDL: &str = "
@@ -21,9 +21,25 @@ CREATE TABLE IF NOT EXISTS records(
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS records_collection_tenant ON records(collection, tenant_key);
--- a reference number (a complaint's or an application's) names one row of its collection: a visitor tracks by it
-CREATE UNIQUE INDEX IF NOT EXISTS records_ref ON records(collection, json_extract(data, '$.ref')) WHERE json_extract(data, '$.ref') IS NOT NULL;
 ";
+/// A reference number (a complaint's or an application's) names one row of its collection: a visitor tracks by it. The
+/// index is on the expression `find_by_ref` asks for, which differs between the two databases (`ref_sql`).
+const REF_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS records_ref ON records(collection, {ref}) WHERE {ref} IS NOT NULL";
+
+/// The table and its indexes.
+pub fn init(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(DDL).map_err(e)?;
+    conn.execute_batch(&REF_INDEX.replace("{ref}", &ref_sql(conn.dialect()))).map_err(e)
+}
+
+/// A row's reference number: `json_extract(data, '$.ref')` in SQLite (the indexed expression since the table began), the same
+/// text through `webx_json_text` in Postgres (db.rs).
+fn ref_sql(d: Dialect) -> String {
+    match d {
+        Dialect::Sqlite => "json_extract(data, '$.ref')".into(),
+        Dialect::Postgres => "webx_json_text(data, 'ref')".into(),
+    }
+}
 
 /// The collections served here, by the route name Studio uses (the content type's singular name).
 pub const COLLECTIONS: [&str; 11] = ["custom-role", "page-template", "page-version", "consent-log", "complaint", "application", "registration", "contact-message", "agent-thread", "review", "release"];
@@ -42,20 +58,46 @@ fn field_ok(f: &str) -> bool {
     !f.is_empty() && f.len() <= 64 && f.chars().next().unwrap().is_ascii_alphabetic() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// SQL for a field: a column, or a path into the data document
-fn expr(field: &str) -> Result<String, String> {
-    Ok(match field {
-        "id" => "id".into(),
-        "documentId" => "document_id".into(),
-        "tenantKey" => "tenant_key".into(),
-        "createdAt" => "created_at".into(),
-        "updatedAt" => "updated_at".into(),
-        f if field_ok(f) => format!("json_extract(data, '$.{f}')"),
+/// A field in SQL: a column, or a path into the data document. `text` is its value as text, `real` as a number, and `order`
+/// what it sorts by (`{dir}` and `{nulls}` filled in, or the direction appended), each as SQLite gives them: a field of the
+/// document sorts as json_extract's value does there (empty, then numbers, then text, byte by byte). Postgres gets the same
+/// through db.rs's functions.
+struct Field {
+    text: String,
+    real: String,
+    order: Vec<String>,
+}
+
+fn expr(d: Dialect, field: &str) -> Result<Field, String> {
+    let column = match field {
+        "id" => Some("id"),
+        "documentId" => Some("document_id"),
+        "tenantKey" => Some("tenant_key"),
+        "createdAt" => Some("created_at"),
+        "updatedAt" => Some("updated_at"),
+        f if field_ok(f) => None,
         f => return Err(format!("unsupported field {f}")),
+    };
+    Ok(match (d, column) {
+        (Dialect::Sqlite, Some(c)) => Field { text: format!("CAST({c} AS TEXT)"), real: format!("CAST({c} AS REAL)"), order: vec![c.to_string()] },
+        (Dialect::Sqlite, None) => {
+            let x = format!("json_extract(data, '$.{field}')");
+            Field { text: format!("CAST({x} AS TEXT)"), real: format!("CAST({x} AS REAL)"), order: vec![x] }
+        }
+        // a column's text sorts byte by byte already (COLLATE "C"); empty first, as in SQLite
+        (Dialect::Postgres, Some(c)) => Field { text: format!("CAST({c} AS TEXT)"), real: format!("webx_real(CAST({c} AS TEXT))"), order: vec![format!("{c} {{dir}} NULLS {{nulls}}")] },
+        (Dialect::Postgres, None) => {
+            let t = format!("webx_json_text(data, '{field}')");
+            Field {
+                text: format!("({t} COLLATE \"C\")"),
+                real: format!("webx_real({t})"),
+                order: vec![format!("webx_json_rank(data, '{field}')"), format!("webx_json_num(data, '{field}')"), format!("{t} COLLATE \"C\"")],
+            }
+        }
     })
 }
 
-fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+fn row_json(r: &crate::db::Row) -> crate::db::Result<Value> {
     let data: String = r.get(3)?;
     let mut o = match serde_json::from_str::<Value>(&data) {
         Ok(Value::Object(m)) => m,
@@ -100,7 +142,7 @@ pub fn create(conn: &Connection, collection: &str, v: &Value, now: &str) -> Resu
     let doc = new_document_id();
     conn.execute(
         "INSERT INTO records(collection, document_id, tenant_key, data, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?5)",
-        rusqlite::params![collection, doc, tenant, Value::Object(m).to_string(), now],
+        crate::params![collection, doc, tenant, Value::Object(m).to_string(), now],
     )
     .map_err(e)?;
     get(conn, collection, &doc)?.ok_or_else(|| "record vanished".to_string())
@@ -119,7 +161,7 @@ pub fn import(conn: &Connection, collection: &str, v: &Value, now: &str) -> Resu
     let updated = v.get("updatedAt").and_then(Value::as_str).unwrap_or(created);
     conn.execute(
         "INSERT INTO records(collection, document_id, tenant_key, data, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6)",
-        rusqlite::params![collection, doc, tenant, Value::Object(m).to_string(), created, updated],
+        crate::params![collection, doc, tenant, Value::Object(m).to_string(), created, updated],
     )
     .map_err(e)?;
     Ok(true)
@@ -143,7 +185,7 @@ pub fn update(conn: &Connection, collection: &str, document_id: &str, v: &Value,
     m.remove("tenantKey");
     conn.execute(
         "UPDATE records SET tenant_key=?1, data=?2, updated_at=?3 WHERE collection=?4 AND document_id=?5",
-        rusqlite::params![tenant, Value::Object(m).to_string(), now, collection, document_id],
+        crate::params![tenant, Value::Object(m).to_string(), now, collection, document_id],
     )
     .map_err(e)?;
     get(conn, collection, document_id)
@@ -155,7 +197,7 @@ pub fn remove(conn: &Connection, collection: &str, document_id: &str) -> Result<
 
 /// The row of a collection with this reference number (`json_extract(data, '$.ref')`, the indexed expression) in this workspace.
 pub fn find_by_ref(conn: &Connection, collection: &str, tenant_key: &str, reference: &str) -> Result<Option<Value>, String> {
-    let mut st = conn.prepare(&format!("SELECT {COLS} FROM records WHERE collection=?1 AND json_extract(data, '$.ref')=?2 AND tenant_key=?3")).map_err(e)?;
+    let mut st = conn.prepare(&format!("SELECT {COLS} FROM records WHERE collection=?1 AND {}=?2 AND tenant_key=?3", ref_sql(conn.dialect()))).map_err(e)?;
     let mut rows = st.query_map([collection, reference, tenant_key], row_json).map_err(e)?;
     rows.next().transpose().map_err(e)
 }
@@ -179,19 +221,23 @@ fn like(s: &str) -> String {
 pub fn list(conn: &Connection, collection: &str, q: &Query) -> Result<(Vec<Value>, usize), String> {
     let mut wh = vec!["collection = ?".to_string()];
     let mut args: Vec<Sql> = vec![Sql::Text(collection.to_string())];
+    let d = conn.dialect();
+    // SQLite's LIKE ignores the case of ASCII letters; in Postgres that is ILIKE
+    let like_op = if d == Dialect::Postgres { "ILIKE" } else { "LIKE" };
     for f in &q.filters {
-        let x = expr(&f.field)?;
+        let x = expr(d, &f.field)?;
         let num = f.value.parse::<f64>().ok();
+        let t = &x.text;
         match f.op.as_str() {
-            "eq" => { wh.push(format!("CAST({x} AS TEXT) = ?")); args.push(Sql::Text(f.value.clone())); }
-            "ne" => { wh.push(format!("({x} IS NULL OR CAST({x} AS TEXT) <> ?)")); args.push(Sql::Text(f.value.clone())); }
-            "contains" => { wh.push(format!("CAST({x} AS TEXT) LIKE ? ESCAPE '\\'")); args.push(Sql::Text(like(&f.value))); }
+            "eq" => { wh.push(format!("{t} = ?")); args.push(Sql::Text(f.value.clone())); }
+            "ne" => { wh.push(format!("({t} IS NULL OR {t} <> ?)")); args.push(Sql::Text(f.value.clone())); }
+            "contains" => { wh.push(format!("{t} {like_op} ? ESCAPE '\\'")); args.push(Sql::Text(like(&f.value))); }
             op @ ("gte" | "lte") => {
                 let sym = if op == "gte" { ">=" } else { "<=" };
                 // ordering a number: 9 comes before 10; dates and ids order as text
                 match num {
-                    Some(n) if f.field != "documentId" && f.field != "createdAt" && f.field != "updatedAt" => { wh.push(format!("CAST({x} AS REAL) {sym} ?")); args.push(Sql::Real(n)); }
-                    _ => { wh.push(format!("CAST({x} AS TEXT) {sym} ?")); args.push(Sql::Text(f.value.clone())); }
+                    Some(n) if f.field != "documentId" && f.field != "createdAt" && f.field != "updatedAt" => { wh.push(format!("{} {sym} ?", x.real)); args.push(Sql::Real(n)); }
+                    _ => { wh.push(format!("{t} {sym} ?")); args.push(Sql::Text(f.value.clone())); }
                 }
             }
             other => return Err(format!("unsupported filter operator {other}")),
@@ -201,7 +247,9 @@ pub fn list(conn: &Connection, collection: &str, q: &Query) -> Result<(Vec<Value
     let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM records{where_sql}"), params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
     let (sf, desc) = q.sort.clone().unwrap_or(("id".into(), false));
     let dir = if desc { "DESC" } else { "ASC" };
-    let sql = format!("SELECT {COLS} FROM records{where_sql} ORDER BY {} {dir}, id {dir} LIMIT ? OFFSET ?", expr(&sf)?);
+    let nulls = if desc { "LAST" } else { "FIRST" };
+    let order = expr(d, &sf)?.order.iter().map(|o| if o.contains("{dir}") { o.replace("{dir}", dir).replace("{nulls}", nulls) } else { format!("{o} {dir}") }).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT {COLS} FROM records{where_sql} ORDER BY {order}, id {dir} LIMIT ? OFFSET ?");
     args.push(Sql::Integer(q.page_size as i64));
     args.push(Sql::Integer(((q.page - 1) * q.page_size) as i64));
     let mut st = conn.prepare(&sql).map_err(e)?;
@@ -226,13 +274,13 @@ pub fn count(conn: &Connection, collection: &str, tenant: Option<&str>, from: Op
 /// optional workspace and creation window `[from, before)` (times as `jobs::iso` writes them): the numbers behind an
 /// analytics screen without reading every row.
 pub fn count_by(conn: &Connection, collection: &str, field: &str, tenant: Option<&str>, from: Option<&str>, before: Option<&str>) -> Result<Vec<(Option<String>, usize)>, String> {
-    let x = expr(field)?;
+    let x = expr(conn.dialect(), field)?.text;
     let mut wh = vec!["collection = ?".to_string()];
     let mut args: Vec<Sql> = vec![Sql::Text(collection.to_string())];
     if let Some(t) = tenant { wh.push("tenant_key = ?".into()); args.push(Sql::Text(t.into())); }
     if let Some(f) = from { wh.push("created_at >= ?".into()); args.push(Sql::Text(f.into())); }
     if let Some(b) = before { wh.push("created_at < ?".into()); args.push(Sql::Text(b.into())); }
-    let sql = format!("SELECT CAST({x} AS TEXT), COUNT(*) FROM records WHERE {} GROUP BY 1", wh.join(" AND "));
+    let sql = format!("SELECT {x}, COUNT(*) FROM records WHERE {} GROUP BY 1", wh.join(" AND "));
     let mut st = conn.prepare(&sql).map_err(e)?;
     let rows = st.query_map(params_from_iter(args.iter()), |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as usize))).map_err(e)?;
     let mut out = Vec::new();
@@ -245,8 +293,8 @@ mod tests {
     use super::*;
     const NOW: &str = "2026-11-24T10:00:00.000Z";
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(DDL).unwrap();
+        let c = crate::db::test_db();
+        init(&c).unwrap();
         c
     }
     fn q(filters: &[(&str, &str, &str)]) -> Query {

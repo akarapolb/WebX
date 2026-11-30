@@ -3,7 +3,8 @@
 //! route serves them unchanged; their metadata (name, mime, caption, alt text,
 //! tags) is in the store's `media` table. Every call is scoped to the tenant of
 //! the bearer token; another tenant's asset is a 404.
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 
 pub const DDL: &str = "
@@ -19,9 +20,7 @@ CREATE INDEX IF NOT EXISTS media_tenant ON media(tenant, id);
 /// Creates the table, and adds width/height to a table made before they existed.
 pub fn ensure(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(DDL).map_err(e)?;
-    let mut st = conn.prepare("PRAGMA table_info(media)").map_err(e)?;
-    let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).map_err(e)?.filter_map(Result::ok).collect();
-    drop(st);
+    let cols = conn.columns("media").map_err(e)?;
     for c in ["width", "height"] {
         if !cols.iter().any(|x| x == c) {
             conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {c} INTEGER;")).map_err(e)?;
@@ -113,7 +112,7 @@ pub fn to_json(tenant: &str, a: &Asset) -> Value {
         "size": a.size, "width": a.width, "height": a.height, "caption": a.caption, "alt": a.alt, "tags": a.tags})
 }
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Asset> {
+fn row(r: &crate::db::Row) -> crate::db::Result<Asset> {
     Ok(Asset { id: r.get(0)?, document_id: r.get(1)?, name: r.get(2)?, mime: r.get(3)?, file: r.get(4)?, size: r.get(5)?, caption: r.get(6)?, alt: r.get(7)?, tags: r.get(8)?, width: r.get(9)?, height: r.get(10)? })
 }
 const COLS: &str = "id, document_id, name, mime, file, size, caption, alt, tags, width, height";
@@ -132,7 +131,8 @@ pub fn get(conn: &Connection, tenant: &str, document_id: &str) -> Result<Option<
 /// Newest first; `search` matches name, caption, alt text and tags (case-insensitive).
 pub fn list(conn: &Connection, tenant: &str, search: Option<&str>, page: usize, size: usize) -> Result<(Vec<Asset>, usize), String> {
     let like = format!("%{}%", search.unwrap_or("").replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    let filter = "tenant=?1 AND (?2='%%' OR name LIKE ?2 ESCAPE '\\' OR caption LIKE ?2 ESCAPE '\\' OR alt LIKE ?2 ESCAPE '\\' OR tags LIKE ?2 ESCAPE '\\')";
+    // LIKE ignores the case of ASCII letters in SQLite; ILIKE does in Postgres
+    let filter = format!("tenant=?1 AND (?2='%%' OR name {l} ?2 ESCAPE '\\' OR caption {l} ?2 ESCAPE '\\' OR alt {l} ?2 ESCAPE '\\' OR tags {l} ?2 ESCAPE '\\')", l = conn.like());
     let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM media WHERE {filter}"), params![tenant, like], |r| r.get(0)).map_err(e)?;
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM media WHERE {filter} ORDER BY id DESC LIMIT ?3 OFFSET ?4")).map_err(e)?;
     let rows = st.query_map(params![tenant, like, size as i64, ((page - 1) * size) as i64], row).map_err(e)?;
@@ -174,7 +174,7 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         ensure(&c).unwrap();
         c
     }
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn an_old_table_without_dimensions_is_upgraded() {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch("CREATE TABLE media(id INTEGER PRIMARY KEY AUTOINCREMENT, document_id TEXT NOT NULL UNIQUE, tenant TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, caption TEXT, alt TEXT, tags TEXT, created_at TEXT NOT NULL);
             INSERT INTO media(document_id, tenant, name, mime, file, size, created_at) VALUES ('o','dga','n','image/png','f',1,'t');").unwrap();
         ensure(&c).unwrap();

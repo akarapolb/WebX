@@ -9,6 +9,13 @@ name: Rust read engine
 #
 # Only on changes that can break that: the engine, the code public-site uses
 # to read Strapi, and Strapi's content types and API settings.
+#
+# Decision D3: both services run on SQLite (development, CI) or Postgres
+# (production) through one database layer (src/db.rs in each). The unit tests
+# and the services' tool tests run a second time against a Postgres service
+# container: the unit tests each in a schema of their own
+# (WEBX_TEST_DATABASE_URL), the binaries in one schema per --db value
+# (WEBX_*_DATABASE_URL with `?schema={db}`), so the same tests need no change.
 on:
   push:
     branches: [main, "phase-*"]
@@ -47,6 +54,16 @@ jobs:
     defaults:
       run:
         working-directory: rust-engine
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: webx
+          POSTGRES_PASSWORD: webx
+          POSTGRES_DB: webx
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U webx" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -62,6 +79,18 @@ jobs:
       - name: webx-control unit tests
         working-directory: webx-control
         run: cargo test --locked
+      # D3: the database layer is one file, kept the same in both services
+      - name: rust-engine and webx-control share one db.rs
+        run: cmp src/db.rs ../webx-control/src/db.rs
+      - name: rust-engine unit tests on Postgres
+        env:
+          WEBX_TEST_DATABASE_URL: postgres://webx:webx@localhost:5432/webx
+        run: cargo test --locked
+      - name: webx-control unit tests on Postgres
+        working-directory: webx-control
+        env:
+          WEBX_TEST_DATABASE_URL: postgres://webx:webx@localhost:5432/webx
+        run: cargo test --locked
       # C5: the agent worker on MicroAgent, against a mock model and a mock tool gateway
       - name: webx-agent job tests
         working-directory: webx-agent
@@ -70,6 +99,16 @@ jobs:
   build-identical:
     needs: unit
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: webx
+          POSTGRES_PASSWORD: webx
+          POSTGRES_DB: webx
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U webx" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -189,6 +228,40 @@ jobs:
       - name: First Rust tenant
         working-directory: rust-engine
         run: node tools/rust-tenant-test.mjs
+      # D3: the same tests with the services on Postgres, one schema per --db value
+      - name: "Postgres: the control plane's tool tests, and a SQLite deployment copied over"
+        env:
+          WEBX_CONTROL_DATABASE_URL: postgres://webx:webx@localhost:5432/webx?schema={db}
+          WEBX_TEST_DATABASE_URL: postgres://webx:webx@localhost:5432/webx
+        run: |
+          node webx-control/tools/parity-test.mjs --reference http://localhost:1337
+          node webx-control/tools/audit-test.mjs
+          node webx-control/tools/identity-test.mjs
+          node webx-control/tools/sessions-test.mjs
+          node webx-control/tools/jobs-test.mjs
+          node webx-control/tools/visitors-test.mjs
+          node webx-control/tools/forms-test.mjs
+          node webx-control/tools/migrate-forms-test.mjs
+          node webx-control/tools/migrate-wp-forms-test.mjs
+          node webx-control/tools/migrate-records-test.mjs
+          node webx-control/tools/migrate-users-test.mjs
+          node webx-control/tools/mfa-test.mjs
+          node webx-control/tools/assist-test.mjs
+          node webx-agent/tools/serve-test.mjs
+          node webx-control/tools/copy-db-test.mjs
+      # both services in one Postgres database, each in its own schemas: the write API, the conformance suite, and a Rust
+      # tenant registered in the control plane and built into a site
+      - name: "Postgres: the engine's write API, conformance suite and first Rust tenant"
+        working-directory: rust-engine
+        env:
+          WEBX_ENGINE_DATABASE_URL: postgres://webx:webx@localhost:5432/webx?schema={db}
+          WEBX_CONTROL_DATABASE_URL: postgres://webx:webx@localhost:5432/webx?schema={db}
+          WEBX_TEST_DATABASE_URL: postgres://webx:webx@localhost:5432/webx
+        run: |
+          node tools/write-test.mjs
+          node tools/conformance.mjs
+          node tools/rust-tenant-test.mjs
+          node tools/copy-db-test.mjs
       - if: failure()
         run: tail -n 200 /tmp/strapi.log
 

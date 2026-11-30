@@ -8,7 +8,7 @@
 //!    job's `idempotencyKey` never gets a second job;
 //!  - `disable`: turns a schedule off with a reason, if it is still enabled at the caller's `runSeq`.
 use crate::jobs::{self, iso, parse_iso};
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 pub const DUE_LIMIT: i64 = 50;
@@ -43,8 +43,8 @@ fn e<E: std::fmt::Display>(x: E) -> String {
 
 const COLS: &str = "id, document_id, tenant_key, owner_email, enabled, next_run_ms, run_seq, created_ms, updated_ms, data";
 
-fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let ms = |i: usize| -> rusqlite::Result<Value> { Ok(r.get::<_, Option<i64>>(i)?.map(|m| Value::String(iso(m))).unwrap_or(Value::Null)) };
+fn row_json(r: &crate::db::Row) -> crate::db::Result<Value> {
+    let ms = |i: usize| -> crate::db::Result<Value> { Ok(r.get::<_, Option<i64>>(i)?.map(|m| Value::String(iso(m))).unwrap_or(Value::Null)) };
     let data = match serde_json::from_str::<Value>(&r.get::<_, String>(9)?) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
@@ -94,7 +94,7 @@ pub fn create(conn: &Connection, v: &Value, now: i64) -> Result<Value, String> {
     let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     conn.execute(
         "INSERT INTO agent_schedules(document_id, tenant_key, owner_email, enabled, next_run_ms, created_ms, updated_ms, data) VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
-        rusqlite::params![doc, tenant, owner, enabled as i64, next, now, Value::Object(data_of(v)).to_string()],
+        crate::params![doc, tenant, owner, enabled as i64, next, now, Value::Object(data_of(v)).to_string()],
     )
     .map_err(e)?;
     get(conn, &doc)?.ok_or_else(|| "schedule vanished".to_string())
@@ -112,7 +112,7 @@ pub fn update(conn: &Connection, id: &str, v: &Value, now: i64) -> Result<Option
     let next = if v.get("nextRunAt").is_some() { time_of(v, "nextRunAt")? } else { time_of(&cur, "nextRunAt")? };
     conn.execute(
         "UPDATE agent_schedules SET enabled=?2, next_run_ms=?3, run_seq=run_seq+1, updated_ms=?4, data=?5 WHERE document_id=?1",
-        rusqlite::params![id, enabled as i64, next, now, Value::Object(data).to_string()],
+        crate::params![id, enabled as i64, next, now, Value::Object(data).to_string()],
     )
     .map_err(e)?;
     get(conn, id)
@@ -125,27 +125,27 @@ pub fn remove(conn: &Connection, id: &str) -> Result<bool, String> {
 /// Newest first.
 pub fn list(conn: &Connection, tenant: Option<&str>, owner: Option<&str>, enabled: Option<bool>, created_from: Option<i64>, page: usize, page_size: usize) -> Result<(Vec<Value>, usize), String> {
     let mut wh = vec!["1=1".to_string()];
-    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    let mut args: Vec<crate::db::Value> = Vec::new();
     for (col, val) in [("tenant_key", tenant), ("owner_email", owner)] {
         if let Some(v) = val {
             wh.push(format!("{col} = ?"));
-            args.push(rusqlite::types::Value::Text(v.to_string()));
+            args.push(crate::db::Value::Text(v.to_string()));
         }
     }
     if let Some(on) = enabled {
         wh.push("enabled = ?".to_string());
-        args.push(rusqlite::types::Value::Integer(on as i64));
+        args.push(crate::db::Value::Integer(on as i64));
     }
     if let Some(ms) = created_from {
         wh.push("created_ms >= ?".to_string());
-        args.push(rusqlite::types::Value::Integer(ms));
+        args.push(crate::db::Value::Integer(ms));
     }
     let w = wh.join(" AND ");
-    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM agent_schedules WHERE {w}"), rusqlite::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
-    args.push(rusqlite::types::Value::Integer(page_size as i64));
-    args.push(rusqlite::types::Value::Integer(((page - 1) * page_size) as i64));
+    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM agent_schedules WHERE {w}"), crate::db::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
+    args.push(crate::db::Value::Integer(page_size as i64));
+    args.push(crate::db::Value::Integer(((page - 1) * page_size) as i64));
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM agent_schedules WHERE {w} ORDER BY created_ms DESC, id DESC LIMIT ? OFFSET ?")).map_err(e)?;
-    let rows = st.query_map(rusqlite::params_from_iter(args.iter()), row_json).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
+    let rows = st.query_map(crate::db::params_from_iter(args.iter()), row_json).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
     Ok((rows, total as usize))
 }
 
@@ -162,7 +162,7 @@ fn merge_data(conn: &Connection, id: &str, set: &[(&str, Value)]) -> Result<(), 
     for (k, v) in set {
         if v.is_null() { data.remove(*k); } else { data.insert((*k).to_string(), v.clone()); }
     }
-    conn.execute("UPDATE agent_schedules SET data=?2 WHERE document_id=?1", rusqlite::params![id, Value::Object(data).to_string()]).map_err(e)?;
+    conn.execute("UPDATE agent_schedules SET data=?2 WHERE document_id=?1", crate::params![id, Value::Object(data).to_string()]).map_err(e)?;
     Ok(())
 }
 
@@ -184,9 +184,9 @@ pub fn advance(conn: &Connection, b: &Value, now: i64) -> Result<Result<Value, S
             return Ok(Err("job needs idempotencyKey, tenantKey, ownerEmail, ownerUserId, title and requiredLevel".into()));
         }
     }
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(e)?;
+    let tx = conn.transaction_immediate().map_err(e)?;
     let done = (|| -> Result<Value, String> {
-        let n = conn.execute("UPDATE agent_schedules SET run_seq=?2+1, next_run_ms=?3, updated_ms=?4 WHERE document_id=?1 AND enabled=1 AND run_seq=?2", rusqlite::params![id, seq, next, now]).map_err(e)?;
+        let n = conn.execute("UPDATE agent_schedules SET run_seq=?2+1, next_run_ms=?3, updated_ms=?4 WHERE document_id=?1 AND enabled=1 AND run_seq=?2", crate::params![id, seq, next, now]).map_err(e)?;
         if n != 1 {
             return Ok(json!({"ok": false}));
         }
@@ -201,7 +201,7 @@ pub fn advance(conn: &Connection, b: &Value, now: i64) -> Result<Result<Value, S
             return Ok(json!({"ok": true, "jobId": null}));
         };
         let key = job["idempotencyKey"].as_str().unwrap_or_default().to_string();
-        let existing: Option<String> = conn.query_row("SELECT document_id FROM agent_jobs WHERE json_extract(data,'$.idempotencyKey') = ?1", [&key], |r| r.get(0)).optional().map_err(e)?;
+        let existing: Option<String> = conn.query_row(&format!("SELECT document_id FROM agent_jobs WHERE {} = ?1", conn.json_text("data", "idempotencyKey")), [&key], |r| r.get(0)).optional().map_err(e)?;
         let job_id = match &existing {
             Some(d) => d.clone(),
             None => {
@@ -216,8 +216,8 @@ pub fn advance(conn: &Connection, b: &Value, now: i64) -> Result<Result<Value, S
         Ok(json!({"ok": true, "jobId": job_id, "existing": existing.is_some()}))
     })();
     match done {
-        Ok(v) => { conn.execute_batch("COMMIT").map_err(e)?; Ok(Ok(v)) }
-        Err(m) => { let _ = conn.execute_batch("ROLLBACK"); Err(m) }
+        Ok(v) => { tx.commit().map_err(e)?; Ok(Ok(v)) }
+        Err(m) => { drop(tx); Err(m) }
     }
 }
 
@@ -227,7 +227,7 @@ pub fn disable(conn: &Connection, b: &Value, now: i64) -> Result<Result<Value, S
     let seq = b.get("expectedSeq").and_then(Value::as_i64).filter(|n| *n >= 0);
     let reason = text_of(b, "reason");
     let (Some(id), Some(seq), Some(reason)) = (id, seq, reason) else { return Ok(Err("documentId, expectedSeq and reason are required".into())) };
-    let n = conn.execute("UPDATE agent_schedules SET enabled=0, run_seq=?2+1, updated_ms=?3 WHERE document_id=?1 AND enabled=1 AND run_seq=?2", rusqlite::params![id, seq, now]).map_err(e)?;
+    let n = conn.execute("UPDATE agent_schedules SET enabled=0, run_seq=?2+1, updated_ms=?3 WHERE document_id=?1 AND enabled=1 AND run_seq=?2", crate::params![id, seq, now]).map_err(e)?;
     if n == 1 {
         merge_data(conn, id, &[
             ("disabledReason", json!(reason)),
@@ -244,7 +244,7 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(jobs::DDL).unwrap();
         c.execute_batch(DDL).unwrap();
         c

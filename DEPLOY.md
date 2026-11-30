@@ -74,6 +74,7 @@ DB persist in named volumes (`strapi-uploads`, `db-data`).
       UI degrades to "contact sales," same as before this feature existed.
 - [ ] PDPA: submission content types are **not** public-readable (verify roles).
 - [ ] WordPress engine, if used: deploy `wordpress/mu-plugins/public-forms-privacy.php` and the changed `public-forms-api.php` (copy both in, as the mu-plugin item below says). Until then, WordPress's REST API gives anyone the complaints, job applications and contact messages it holds (`/wp-json/wp/v2/complaint`, `/application`, `/contact-message`). It also lists every file sent with them in the media library, at an address anyone can download from. Once deployed, only editors who may read a workspace's submissions can read them, and new files are stored encrypted. Files stored before then are hidden from the media library at once, but their addresses keep working until they are protected: as an administrator, open Settings → WebX Forms and press **Protect stored files**. wp-admin shows a notice while any are left. Without a browser: `curl -X POST -u <admin>:<application password> https://<wordpress>/wp-json/webx/v1/form-files/protect`, repeated until `"remaining": 0`. Each file is encrypted under `WEBX_WP_PII_KEY` and checked; only then are its unencrypted copies deleted. Keep that key safe, as the personal data already depends on it: without it the files cannot be read. Check afterwards that an old file's address answers 404 and that `/wp-json/wp/v2/complaint` answers 401.
+- [ ] If you run `webx-control` (or the Rust engine) in production: give it Postgres rather than its SQLite file, `WEBX_CONTROL_DATABASE_URL` (`WEBX_ENGINE_DATABASE_URL` for the engine). The Compose stack's own `db` will do, in a schema of its own that `db-backup`'s nightly `pg_dump` then covers. A deployment already running on SQLite moves over with `copy-db`. See "webx-control and the Rust engine on Postgres" below.
 - [ ] Cookie TTLs match Strapi `auth.sessions.*` lifespans.
 - [ ] WordPress engine, if used: after adding or changing a file under
       `wordpress/mu-plugins/`, an image rebuild alone does **not** update an
@@ -192,6 +193,51 @@ again. It also turns off if they lose access to the workspace, if the agent's
 permissions drop below what the job needs, or after three failed runs in a
 row. Strapi deletes finished jobs after 90 days (their checkpoints after 7)
 and turned-off schedules after 180.
+
+## webx-control and the Rust engine on Postgres (decision D3)
+
+Each is one binary that keeps its data in a SQLite file by default (`--db`). That is what development and CI use. In production,
+give each a Postgres database. The code is the same: every query goes through `src/db.rs` (one file, the same in both services).
+
+- **Where.** `WEBX_CONTROL_DATABASE_URL=postgres://<user>:<password>@<host>:5432/<database>` for the control plane,
+  `WEBX_ENGINE_DATABASE_URL=...` for the engine. Set them in the environment (`.env` for Compose, which passes
+  `WEBX_CONTROL_DATABASE_URL` to the `webx-control` service), not on the command line. When one is set, `--db` is not opened.
+- **Schemas.** Each service keeps to its own schema: `webx_control` and `webx_engine`, or the one an address names with
+  `?schema=<name>`. Both can therefore share one database, Strapi's included. In the Compose stack that is the `db` service,
+  for example `postgres://strapi:<DATABASE_PASSWORD>@db:5432/strapi`. `db-backup`'s nightly `pg_dump` then covers them as well.
+- **Least privilege.** Rather than Strapi's own user, give each service a role that owns its schema. With the schema already
+  there, the service needs no right to create anything in the database:
+
+  ```sql
+  CREATE ROLE webx_control LOGIN PASSWORD '<a long random value>';
+  CREATE SCHEMA webx_control AUTHORIZATION webx_control;
+  ```
+
+- **TLS.** Add `?sslmode=require` to the address (or `sslmode=verify-full&sslrootcert=<ca file>`) when the database is not on
+  the same private network.
+- **One instance per schema.** Each service uses one connection at a time, as it did with its SQLite file, and the control plane
+  keeps captchas and rate limits in memory. Do not run two replicas against one schema.
+
+**Moving a running deployment off SQLite.** Stop the service and copy its file into the new, empty schema, then start the service
+with the variable set:
+
+```bash
+docker compose stop webx-control
+docker compose run --rm -e WEBX_CONTROL_DATABASE_URL='postgres://...' webx-control copy-db --from /data/control.db
+# put WEBX_CONTROL_DATABASE_URL in .env, then
+docker compose up -d webx-control
+```
+
+The file is brought up to the running version first. The schema must be empty, and a second copy into it is refused. Rows keep
+their ids and order. The signing key, the sealed secrets and the encrypted personal data and files come over as they are, so keep
+`WEBX_PII_KEY` and `WEBX_CONTROL_SECRET_KEY` unchanged. The SQLite file is left as it was. Going back means unsetting the
+variable, and anything written to Postgres since is not in the file. The engine moves the same way:
+`WEBX_ENGINE_DATABASE_URL=postgres://... webx-read-engine copy-db --from engine.db`.
+
+CI runs every unit and tool test of both services on SQLite, then again on Postgres, together with these copies
+(`.github/workflows/rust-engine.yml`).
+
+---
 
 ## Billing (Stripe)
 

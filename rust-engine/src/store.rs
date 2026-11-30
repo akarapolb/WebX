@@ -1,7 +1,8 @@
 //! The engine's own durable store (docs/target-architecture.md, track R2).
 //!
 //! A snapshot exported from Strapi is one JSON document. This module keeps the
-//! same document in SQLite, one row per entry, so the engine can start from its
+//! same document in the engine's database (SQLite, or Postgres in production:
+//! decision D3, db.rs), one row per entry, so the engine can start from its
 //! own database instead of an export file, and so later milestones (the write
 //! API, R3) have somewhere to put what editors save. The read logic is
 //! unchanged: `read_doc` rebuilds the document and the engine serves it from
@@ -14,8 +15,16 @@
 //!   entries(type, tenant, locale, seq, document_id, data)
 //!                                    data is the entry's JSON text, verbatim, so key order is kept;
 //!                                    seq keeps export order (id ascending)
-use rusqlite::{params, Connection};
+use crate::db::{self, Connection};
+use crate::params;
 use serde_json::{Map, Value};
+
+/// The Postgres schema the engine works in when its address names none (it can share a database with the control
+/// plane, which keeps to its own: decision D3).
+pub const SCHEMA: &str = "webx_engine";
+
+/// Every table the engine keeps: what `import` replaces.
+const TABLES: &str = "meta, schema_items, special, entries, drafts, tokens, media";
 
 /// 1 = reads only (R2); 2 adds drafts and write tokens (R3). `open_rw` upgrades 1 to 2.
 const VERSION: i64 = 2;
@@ -60,7 +69,7 @@ pub fn write_doc(conn: &mut Connection, doc: &Value) -> Result<usize, String> {
     tx.execute_batch(DDL).map_err(e)?;
     tx.execute_batch(DDL2).map_err(e)?;
     crate::media::ensure(&tx).map_err(e)?;
-    tx.execute_batch(&format!("PRAGMA user_version = {VERSION};")).map_err(e)?;
+    tx.set_user_version(VERSION).map_err(e)?;
 
     let obj = doc.as_object().ok_or("store: the snapshot is not an object")?;
     for (k, v) in obj {
@@ -106,7 +115,7 @@ pub fn write_doc(conn: &mut Connection, doc: &Value) -> Result<usize, String> {
 
 /// Rebuild the snapshot document from the database.
 pub fn read_doc(conn: &Connection) -> Result<Value, String> {
-    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
+    let v: i64 = conn.user_version().map_err(e)?;
     if !(OLDEST..=VERSION).contains(&v) { return Err(format!("store: unsupported database version {v} (expected {OLDEST} to {VERSION}); run `import` again")); }
     let parse = |s: String| -> Result<Value, String> { serde_json::from_str(&s).map_err(e) };
 
@@ -152,31 +161,63 @@ pub fn read_doc(conn: &Connection) -> Result<Value, String> {
     Ok(Value::Object(doc))
 }
 
-/// Create a fresh database file from a snapshot document (replaces any file at `path`).
-pub fn import(doc: &Value, path: &str) -> Result<usize, String> {
-    let _ = std::fs::remove_file(path);
-    if let Some(dir) = std::path::Path::new(path).parent() { if !dir.as_os_str().is_empty() { std::fs::create_dir_all(dir).map_err(e)?; } }
-    let mut conn = Connection::open(path).map_err(e)?;
+/// Open the engine's database: a Postgres address (in its schema), or a SQLite file that must already be there.
+fn open_existing(target: &str) -> Result<Connection, String> {
+    let shown = db::redacted(target);
+    if db::is_postgres_url(target) {
+        let conn = Connection::open(target, SCHEMA).map_err(|x| format!("store: {shown}: {x}"))?;
+        if !conn.has_table("meta").map_err(e)? { return Err(format!("store: no engine database in {shown}; run `import` first")); }
+        return Ok(conn);
+    }
+    if !std::path::Path::new(target).exists() { return Err(format!("store: no database at {target}; run `import` first")); }
+    Connection::open(target, SCHEMA).map_err(e)
+}
+
+/// Create a fresh database from a snapshot document: replaces any SQLite file at `target`, or every engine table in the
+/// Postgres schema.
+pub fn import(doc: &Value, target: &str) -> Result<usize, String> {
+    let mut conn = if db::is_postgres_url(target) {
+        let conn = Connection::open(target, SCHEMA).map_err(|x| format!("store: {}: {x}", db::redacted(target)))?;
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {TABLES}")).map_err(e)?;
+        conn
+    } else {
+        let _ = std::fs::remove_file(target);
+        if let Some(dir) = std::path::Path::new(target).parent() { if !dir.as_os_str().is_empty() { std::fs::create_dir_all(dir).map_err(e)?; } }
+        Connection::open(target, SCHEMA).map_err(e)?
+    };
     write_doc(&mut conn, doc)
 }
 
-/// Load the snapshot document from a database file.
-pub fn load(path: &str) -> Result<Value, String> {
-    if !std::path::Path::new(path).exists() { return Err(format!("store: no database at {path}; run `import` first")); }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(e)?;
+/// Load the snapshot document from the database (a SQLite file is opened read-only).
+pub fn load(target: &str) -> Result<Value, String> {
+    if db::is_postgres_url(target) {
+        return read_doc(&open_existing(target)?);
+    }
+    if !std::path::Path::new(target).exists() { return Err(format!("store: no database at {target}; run `import` first")); }
+    let conn = Connection::open_read_only(target).map_err(e)?;
     read_doc(&conn)
 }
 
 /// Open for writing; a version 1 database gets the R3 tables and becomes version 2.
-pub fn open_rw(path: &str) -> Result<Connection, String> {
-    if !std::path::Path::new(path).exists() { return Err(format!("store: no database at {path}; run `import` first")); }
-    let conn = Connection::open(path).map_err(e)?;
-    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
+pub fn open_rw(target: &str) -> Result<Connection, String> {
+    let conn = open_existing(target)?;
+    let v: i64 = conn.user_version().map_err(e)?;
     if !(OLDEST..=VERSION).contains(&v) { return Err(format!("store: unsupported database version {v}")); }
     conn.execute_batch(DDL2).map_err(e)?;
     crate::media::ensure(&conn).map_err(e)?;
-    conn.execute_batch(&format!("PRAGMA user_version = {VERSION};")).map_err(e)?;
+    conn.set_user_version(VERSION).map_err(e)?;
     Ok(conn)
+}
+
+/// The engine's tables, empty, in a database that has none yet (where `copy-db` puts a SQLite store's rows).
+pub fn create_tables(conn: &Connection) -> Result<(), String> {
+    if conn.has_table("meta").map_err(e)? {
+        return Err("store: the target already has the engine's tables".into());
+    }
+    conn.execute_batch(DDL).map_err(e)?;
+    conn.execute_batch(DDL2).map_err(e)?;
+    crate::media::ensure(conn).map_err(e)?;
+    conn.set_user_version(VERSION).map_err(e)
 }
 
 /// Every draft: (type, tenant, locale, entry JSON).
@@ -188,9 +229,13 @@ pub fn load_drafts(conn: &Connection) -> Result<Vec<(String, String, String, Val
     Ok(out)
 }
 
+/// Save a draft. As SQLite's INSERT OR REPLACE did, a draft saved again is written anew, so it comes last in
+/// `load_drafts`' order (the order the engine lists drafts in after a restart).
 pub fn save_draft(conn: &Connection, plural: &str, tenant: &str, locale: &str, doc_id: &str, data: &Value) -> Result<(), String> {
-    conn.execute("INSERT OR REPLACE INTO drafts(type, tenant, locale, document_id, data) VALUES (?1,?2,?3,?4,?5)", params![plural, tenant, locale, doc_id, data.to_string()]).map_err(e)?;
-    Ok(())
+    let tx = conn.transaction().map_err(e)?;
+    tx.execute("DELETE FROM drafts WHERE type=?1 AND tenant=?2 AND locale=?3 AND document_id=?4", params![plural, tenant, locale, doc_id]).map_err(e)?;
+    tx.execute("INSERT INTO drafts(type, tenant, locale, document_id, data) VALUES (?1,?2,?3,?4,?5)", params![plural, tenant, locale, doc_id, data.to_string()]).map_err(e)?;
+    tx.commit().map_err(e)
 }
 
 pub fn delete_draft(conn: &Connection, plural: &str, tenant: &str, locale: &str, doc_id: &str) -> Result<(), String> {
@@ -250,7 +295,7 @@ mod tests {
 
     #[test]
     fn round_trip_keeps_the_document_and_the_key_order() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = crate::db::test_db();
         let n = write_doc(&mut conn, &doc()).unwrap();
         assert_eq!(n, 4);
         let back = read_doc(&conn).unwrap();
@@ -265,7 +310,7 @@ mod tests {
     #[test]
     fn empty_collections_survive_the_round_trip() {
         // the read API answers 200 with an empty list for these, never 404
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = crate::db::test_db();
         write_doc(&mut conn, &doc()).unwrap();
         let back = read_doc(&conn).unwrap();
         assert_eq!(back["data"]["datasets"], json!({"dga": {"th": [], "en": []}}));
@@ -275,7 +320,7 @@ mod tests {
 
     #[test]
     fn entries_keep_export_order() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = crate::db::test_db();
         write_doc(&mut conn, &doc()).unwrap();
         let back = read_doc(&conn).unwrap();
         let slugs: Vec<&str> = back["data"]["pages"]["hub"]["th"].as_array().unwrap().iter().map(|r| r["slug"].as_str().unwrap()).collect();
@@ -284,10 +329,26 @@ mod tests {
 
     #[test]
     fn a_database_from_another_version_is_refused() {
-        let mut conn = Connection::open_in_memory().unwrap();
+        let mut conn = crate::db::test_db();
         write_doc(&mut conn, &doc()).unwrap();
-        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        conn.set_user_version(99).unwrap();
         assert!(read_doc(&conn).unwrap_err().contains("unsupported database version 99"));
+    }
+
+    /// With a Postgres given (CI): a SQLite store copied over reads back as the same document, drafts in their order.
+    #[test]
+    fn a_sqlite_store_copies_into_postgres() {
+        let Some(to) = crate::db::test_connection() else { return };
+        let mut from = crate::db::Connection::open_in_memory().unwrap();
+        write_doc(&mut from, &doc()).unwrap();
+        save_draft(&from, "pages", "hub", "th", "b", &serde_json::json!({"documentId": "b", "slug": "b2"})).unwrap();
+        save_draft(&from, "pages", "hub", "th", "a", &serde_json::json!({"documentId": "a", "slug": "a2"})).unwrap();
+        create_tables(&to).unwrap();
+        crate::db::copy(&from, &to).unwrap();
+        assert_eq!(read_doc(&to).unwrap(), doc());
+        let ids: Vec<String> = load_drafts(&to).unwrap().into_iter().map(|d| d.3["documentId"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, ["b", "a"], "drafts keep the order they were saved in");
+        assert!(create_tables(&to).is_err(), "tables are made only where there are none");
     }
 
     #[test]

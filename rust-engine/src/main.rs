@@ -11,6 +11,7 @@
 //! docs/target-architecture.md track R2); `--db` then starts the engine from
 //! that store instead of the export file. Reads are identical either way.
 
+mod db;
 mod media;
 mod query;
 mod store;
@@ -134,7 +135,7 @@ fn sort_fields_first(v: Value, sort: &[&str]) -> Value {
 /// The served content plus, with --db, the store the write API saves to.
 pub struct App {
     eng: RwLock<write::Engine>,
-    conn: Option<Mutex<rusqlite::Connection>>,
+    conn: Option<Mutex<db::Connection>>,
     /// where uploaded files go (the same folder /uploads serves)
     uploads: String,
 }
@@ -246,7 +247,7 @@ async fn write_api(State(app): State<Shared>, method: Method, headers: HeaderMap
 
 /// R4, /write/_media: upload (raw body, ?name=), library list, edit, delete. Tenant-scoped.
 #[allow(clippy::too_many_arguments)]
-fn media_api(app: &App, conn: &Mutex<rusqlite::Connection>, method: &Method, tenant: &str, rest: &[&str], q: &std::collections::HashMap<&str, &str>, headers: &HeaderMap, body: &Bytes) -> Response {
+fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &str, rest: &[&str], q: &std::collections::HashMap<&str, &str>, headers: &HeaderMap, body: &Bytes) -> Response {
     let c = conn.lock().unwrap();
     let fail = |m: String| error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", &m);
     let dir = std::path::Path::new(&app.uploads).join(media::safe(tenant));
@@ -293,7 +294,7 @@ fn media_api(app: &App, conn: &Mutex<rusqlite::Connection>, method: &Method, ten
 /// `webx-read-engine token --db <path> --tenant <key> [--label <text>]`: prints a new
 /// write token for the tenant once; only its hash is stored.
 fn token_command() {
-    let db = arg("db", "snapshot/engine.db");
+    let db = database(&arg("db", "snapshot/engine.db"));
     let tenant = arg("tenant", "");
     if tenant.is_empty() { panic!("--tenant <key> is required"); }
     let conn = store::open_rw(&db).unwrap_or_else(|e| panic!("{e}"));
@@ -302,19 +303,49 @@ fn token_command() {
     println!("{token}");
 }
 
+/// The database `--db` names: a SQLite file, or, when WEBX_ENGINE_DATABASE_URL is set, that Postgres address (decision D3,
+/// db.rs), in the schema `webx_engine` unless the address ends `?schema=<name>` (`{db}` there: a name made from --db). The
+/// address comes from the environment so its password is not on the command line.
+fn database(db_arg: &str) -> String {
+    db::target(std::env::var("WEBX_ENGINE_DATABASE_URL").ok().filter(|u| !u.trim().is_empty()), db_arg)
+}
+
 fn arg(name: &str, default: &str) -> String {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == &format!("--{name}")).and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| default.to_string())
 }
 
-/// `webx-read-engine import`: snapshot file -> the engine's own SQLite store.
+/// `webx-read-engine copy-db --from <engine.db>`: a SQLite store copied into the empty schema WEBX_ENGINE_DATABASE_URL names
+/// (decision D3: moving to Postgres). The file is brought up to this version first; ids and the order rows were written in
+/// are kept.
+fn copy_command() {
+    let from = arg("from", "");
+    if from.is_empty() || !std::path::Path::new(&from).exists() {
+        panic!("copy-db: --from <the SQLite store to copy> is required, and must exist");
+    }
+    let target = database(&arg("db", ""));
+    if !db::is_postgres_url(&target) {
+        panic!("copy-db: set WEBX_ENGINE_DATABASE_URL to the Postgres database to copy into");
+    }
+    let shown = db::redacted(&target);
+    let source = store::open_rw(&from).unwrap_or_else(|e| panic!("{from}: {e}"));
+    let to = db::Connection::open(&target, store::SCHEMA).unwrap_or_else(|e| panic!("{shown}: {e}"));
+    store::create_tables(&to).unwrap_or_else(|e| panic!("{shown}: {e}"));
+    let done = db::copy(&source, &to).unwrap_or_else(|e| panic!("copy-db: {e}"));
+    for (t, n) in &done {
+        eprintln!("[webx-read-engine] {t}: {n} row(s)");
+    }
+    eprintln!("[webx-read-engine] copied {} row(s) in {} table(s) from {from} into {shown}", done.iter().map(|(_, n)| n).sum::<usize>(), done.len());
+}
+
+/// `webx-read-engine import`: snapshot file -> the engine's own store (SQLite, or Postgres).
 fn import_command() {
     let path = arg("snapshot", "snapshot/snapshot.json");
-    let db = arg("db", "snapshot/engine.db");
+    let db = database(&arg("db", "snapshot/engine.db"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     let snap = Snapshot::load(&text).unwrap_or_else(|e| panic!("{e}"));
     let n = store::import(&snap.doc, &db).unwrap_or_else(|e| panic!("{e}"));
-    eprintln!("[webx-read-engine] imported {n} entries from {path} into {db}");
+    eprintln!("[webx-read-engine] imported {n} entries from {path} into {}", db::redacted(&db));
 }
 
 #[tokio::main]
@@ -322,9 +353,11 @@ async fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("import") => { import_command(); return; }
         Some("token") => { token_command(); return; }
+        Some("copy-db") => { copy_command(); return; }
         _ => {}
     }
-    let db = arg("db", "");
+    // no --db and no WEBX_ENGINE_DATABASE_URL: read-only, from a snapshot file
+    let db = if std::env::var("WEBX_ENGINE_DATABASE_URL").is_ok_and(|u| !u.trim().is_empty()) { database(&arg("db", "")) } else { arg("db", "") };
     let port: u16 = arg("port", "1338").parse().expect("--port");
     let uploads = arg("uploads", "../strapi-cms/public/uploads");
     let (snap, from) = if db.is_empty() {
@@ -333,7 +366,7 @@ async fn main() {
         (Snapshot::load(&text).unwrap_or_else(|e| panic!("{e}")), format!("snapshot {path}"))
     } else {
         let doc = store::load(&db).unwrap_or_else(|e| panic!("{e}"));
-        (Snapshot::from_doc(doc).unwrap_or_else(|e| panic!("{e}")), format!("database {db}"))
+        (Snapshot::from_doc(doc).unwrap_or_else(|e| panic!("{e}")), format!("database {}", db::redacted(&db)))
     };
     let n: usize = snap.doc["data"].as_object().map(|m| m.len()).unwrap_or(0);
     eprintln!("[webx-read-engine] from {from}: {n} collection(s), {} tenant(s), exported {} from {}", snap.tenants.len(),

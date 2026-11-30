@@ -8,7 +8,8 @@ description = "WebX control plane: tenant registry, bookkeeping, identity tokens
 axum = { version = "0.7", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+# decision D3: SQLite (development, CI) and Postgres (production) through one API, src/db.rs
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite"] }
 sha2 = "0.10"
 # HMAC (derived keys, recovery codes) and SHA-1 (TOTP, RFC 6238's default, what every authenticator app uses): C4 steps 3 and 4
 hmac = "0.12"

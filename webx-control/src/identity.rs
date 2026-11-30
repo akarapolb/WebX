@@ -24,7 +24,7 @@
 use crate::roles;
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Value};
 
 pub const ISSUER: &str = "webx-control";
@@ -61,17 +61,17 @@ fn e<E: std::fmt::Display>(x: E) -> String {
 
 /// Whether `table` exists and lacks `column`.
 fn lacks_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
-    let count = |sql: &str, args: &[&str]| conn.query_row(sql, rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0)).map_err(e);
-    Ok(count("SELECT COUNT(*) FROM pragma_table_info(?1)", &[table])? > 0 && count("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2", &[table, column])? == 0)
+    let cols = conn.columns(table).map_err(e)?;
+    Ok(!cols.is_empty() && !cols.iter().any(|c| c == column))
 }
 
 /// A database made before `super_admin` or `custom_role` existed gets the column (idempotent).
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     if lacks_column(conn, "users", "super_admin")? {
-        conn.execute("ALTER TABLE users ADD COLUMN super_admin INTEGER NOT NULL DEFAULT 0", []).map_err(e)?;
+        conn.execute_batch("ALTER TABLE users ADD COLUMN super_admin INTEGER NOT NULL DEFAULT 0").map_err(e)?;
     }
     if lacks_column(conn, "memberships", "custom_role")? {
-        conn.execute("ALTER TABLE memberships ADD COLUMN custom_role TEXT", []).map_err(e)?;
+        conn.execute_batch("ALTER TABLE memberships ADD COLUMN custom_role TEXT").map_err(e)?;
     }
     Ok(())
 }
@@ -98,7 +98,7 @@ pub fn stored_key(conn: &Connection) -> Result<Option<SigningKey>, String> {
             let seed: [u8; 32] = seed.try_into().map_err(|_| "stored signing key is damaged")?;
             Ok(Some(SigningKey::from_bytes(&seed)))
         }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(crate::db::Error::QueryReturnedNoRows) => Ok(None),
         Err(x) => Err(e(x)),
     }
 }
@@ -270,17 +270,16 @@ pub fn upsert(conn: &Connection, email: &str, body: &Value, now: &str) -> Result
     let existing: Option<i64> = conn.query_row("SELECT id FROM users WHERE email=?1", [&email], |r| r.get(0)).ok();
     let id = match existing {
         Some(id) => {
-            conn.execute("UPDATE users SET name=?1, disabled=?2, super_admin=?3, updated_at=?4 WHERE id=?5", rusqlite::params![name, disabled, super_admin, now, id]).map_err(e)?;
+            conn.execute("UPDATE users SET name=?1, disabled=?2, super_admin=?3, updated_at=?4 WHERE id=?5", crate::params![name, disabled, super_admin, now, id]).map_err(e)?;
             conn.execute("DELETE FROM memberships WHERE user_id=?1", [id]).map_err(e)?;
             id
         }
-        None => {
-            conn.execute("INSERT INTO users(email, name, disabled, super_admin, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?5)", rusqlite::params![email, name, disabled, super_admin, now]).map_err(e)?;
-            conn.last_insert_rowid()
-        }
+        None => conn
+            .query_row("INSERT INTO users(email, name, disabled, super_admin, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?5) RETURNING id", crate::params![email, name, disabled, super_admin, now], |r| r.get(0))
+            .map_err(e)?,
     };
     for (k, r, c) in &members {
-        conn.execute("INSERT INTO memberships(user_id, tenant_key, role, custom_role) VALUES (?1,?2,?3,?4)", rusqlite::params![id, k, r, c]).map_err(e)?;
+        conn.execute("INSERT INTO memberships(user_id, tenant_key, role, custom_role) VALUES (?1,?2,?3,?4)", crate::params![id, k, r, c]).map_err(e)?;
     }
     Ok(existing.is_none())
 }
@@ -450,7 +449,7 @@ mod tests {
     use super::*;
     const NOW: &str = "2026-11-24T10:00:00.000Z";
     fn db() -> (Connection, Keys) {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         let k = Keys::load(&c, None, None).unwrap();
         (c, k)
@@ -525,7 +524,7 @@ mod tests {
 
     #[test]
     fn an_old_database_gets_the_new_columns_and_keeps_its_rows() {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         // the tables as the first version made them
         c.execute_batch("CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, name TEXT, disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
                          CREATE TABLE memberships(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, tenant_key TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(user_id, tenant_key));
@@ -722,7 +721,7 @@ mod tests {
 
     #[test]
     fn an_older_database_gets_the_column() {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch("CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, name TEXT, disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); INSERT INTO users(email, created_at, updated_at) VALUES ('old@example.org','x','x');").unwrap();
         migrate(&c).unwrap();
         migrate(&c).unwrap();
@@ -839,7 +838,7 @@ mod tests {
         let done = Keys::load(&c, Some(&seed_b64(5)), None).unwrap();
         assert_eq!(verify(&c, &done, &t, AUD_STUDIO, 1_100).unwrap_err(), "unknown signing key", "and not after");
         // `database` with nothing stored is a mistake worth stopping for
-        let empty = Connection::open_in_memory().unwrap();
+        let empty = crate::db::test_db();
         empty.execute_batch(DDL).unwrap();
         assert!(Keys::load(&empty, Some(&seed_b64(5)), Some("database")).is_err());
         assert!(Keys::load(&empty, Some(&seed_b64(5)), Some("garbage!")).is_err());

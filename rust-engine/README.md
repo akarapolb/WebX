@@ -32,7 +32,7 @@ cd ../public-site && STRAPI_URL=http://localhost:1338 npm run build
 `snapshot/` and `fixtures/` are git-ignored: they are content, not code.
 Export again after content changes (a publish), then rebuild.
 
-### Own database (SQLite)
+### Own database (SQLite, or Postgres)
 
 The engine has its own durable store, so it can start without an export file
 (track R2 of `../docs/target-architecture.md`):
@@ -47,10 +47,27 @@ target/release/webx-read-engine --db snapshot/engine.db --port 1338
 verbatim so key order is kept), plus the schema, the special answers and the
 shape of every collection, so an empty collection is still a 200 with an empty
 list. Reads are identical to snapshot mode: the document is rebuilt from the
-database at start and served from memory. The database file has a version
+database at start and served from memory. The database has a version
 (`PRAGMA user_version`); the engine refuses another version. The write API
-(R3) will write to this same store. SQLite is built into the binary, which is
-why it is about 3.5 MB instead of 1.8 MB.
+(R3) writes to this same store. SQLite is built into the binary.
+
+In production the store can be Postgres instead (decision D3): set
+`WEBX_ENGINE_DATABASE_URL=postgres://<user>:<password>@<host>:5432/<database>`
+in the environment, and `import`, `token`, `copy-db` and the server use it
+(`--db` is then not opened). The engine keeps to the schema `webx_engine`
+unless the address ends `?schema=<name>`, so it can share one database with
+the control plane (`webx_control`). The code is the same for both databases:
+every query goes through `src/db.rs`, the same file as webx-control's (CI
+compares them); see webx-control's README, Database. A store made on SQLite
+moves over with `copy-db`, into an empty schema, with its ids and the order
+drafts were saved in:
+
+```sh
+WEBX_ENGINE_DATABASE_URL=postgres://... target/release/webx-read-engine copy-db --from snapshot/engine.db
+```
+
+Run one engine per schema: it holds one connection at a time, as it did with
+its SQLite file.
 
 ### Write API (R3)
 
@@ -156,7 +173,12 @@ as Strapi answered them. `/api/<plural>/<documentId>` returns one entry.
 ## Tests
 
 ```sh
-cargo test                                   # query parsing, filters, trimming (unit)
+cargo test                                   # query parsing, filters, trimming, the store (unit)
+WEBX_TEST_DATABASE_URL=postgres://... cargo test   # the same on Postgres, each test in a schema of its own
+node tools/write-test.mjs                    # the write API end to end, and a restart
+node tools/conformance.mjs                   # Studio's conformance suite through the Rust adapter
+node tools/copy-db-test.mjs                  # a SQLite store copied into Postgres serves the same (needs WEBX_TEST_DATABASE_URL)
+# with WEBX_ENGINE_DATABASE_URL=postgres://...?schema={db} the tool tests run on Postgres unchanged ({db}: a schema per --db file)
 
 # contract + build test, all steps in one command (needs a running Strapi
 # with content on 1337 and the release binary); CI runs exactly this:

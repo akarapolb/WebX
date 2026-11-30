@@ -2,7 +2,7 @@
 //! workspace, when. Append-only: rows are added and read, never changed or
 //! deleted. Rows have the shape Strapi's `audit-log` type has, so Studio's
 //! governance code reads and writes them unchanged.
-use rusqlite::{params_from_iter, types::Value as Sql, Connection};
+use crate::db::{params_from_iter, Value as Sql, Connection};
 use serde_json::{json, Value};
 
 pub const DDL: &str = "
@@ -72,7 +72,7 @@ pub fn create(conn: &Connection, row: &Value, now: &str) -> Result<Value, String
     conn.execute(
         "INSERT INTO audit(document_id, action, content_type, entry_id, admin_email, tenant_key, at, actor, target_ref, method, path, tokens, created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        rusqlite::params![
+        crate::params![
             doc, action, text(row, "contentType"), text(row, "entryId"), text(row, "adminEmail"), text(row, "tenantKey"), text(row, "at").or_else(|| Some(now.to_string())),
             text(row, "actor"), text(row, "targetRef"), text(row, "method"), text(row, "path"), tokens, text(row, "createdAt").unwrap_or_else(|| now.to_string())
         ],
@@ -81,8 +81,8 @@ pub fn create(conn: &Connection, row: &Value, now: &str) -> Result<Value, String
     get(conn, &doc)?.ok_or_else(|| "audit: row vanished".to_string())
 }
 
-fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let s = |i: usize| -> rusqlite::Result<Value> { Ok(r.get::<_, Option<String>>(i)?.map(Value::String).unwrap_or(Value::Null)) };
+fn row_json(r: &crate::db::Row) -> crate::db::Result<Value> {
+    let s = |i: usize| -> crate::db::Result<Value> { Ok(r.get::<_, Option<String>>(i)?.map(Value::String).unwrap_or(Value::Null)) };
     let created: String = r.get(13)?;
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "documentId": r.get::<_, String>(1)?,
@@ -120,6 +120,7 @@ fn like(s: &str) -> String {
 }
 
 pub fn list(conn: &Connection, q: &Query) -> Result<(Vec<Value>, usize), String> {
+    let like_op = conn.like();
     let mut wh: Vec<String> = Vec::new();
     let mut args: Vec<Sql> = Vec::new();
     for f in &q.filters {
@@ -130,20 +131,20 @@ pub fn list(conn: &Connection, q: &Query) -> Result<(Vec<Value>, usize), String>
             "ne" => { wh.push(format!("({col} IS NULL OR {col} <> ?)")); args.push(val); }
             "gte" => { wh.push(format!("{col} >= ?")); args.push(val); }
             "lte" => { wh.push(format!("{col} <= ?")); args.push(val); }
-            "contains" => { wh.push(format!("{col} LIKE ? ESCAPE '\\'")); args.push(Sql::Text(like(&f.value))); }
+            "contains" => { wh.push(format!("{col} {like_op} ? ESCAPE '\\'")); args.push(Sql::Text(like(&f.value))); }
             other => return Err(format!("unsupported filter operator {other}")),
         }
     }
     if let Some(s) = q.q.as_deref().filter(|s| !s.is_empty()) {
-        let any: Vec<String> = TEXT_SEARCH.iter().map(|c| format!("{c} LIKE ? ESCAPE '\\'")).collect();
+        let any: Vec<String> = TEXT_SEARCH.iter().map(|c| format!("{c} {like_op} ? ESCAPE '\\'")).collect();
         wh.push(format!("({})", any.join(" OR ")));
         for _ in TEXT_SEARCH { args.push(Sql::Text(like(s))); }
     }
     let where_sql = if wh.is_empty() { String::new() } else { format!(" WHERE {}", wh.join(" AND ")) };
     let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM audit{where_sql}"), params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
     let (sort_col, _) = column(&q.sort.0).ok_or_else(|| format!("unknown audit field {}", q.sort.0))?;
-    let dir = if q.sort.1 { "DESC" } else { "ASC" };
-    let sql = format!("SELECT {COLS} FROM audit{where_sql} ORDER BY {sort_col} {dir}, id {dir} LIMIT ? OFFSET ?");
+    let (order, dir) = (crate::db::order(q.sort.1), if q.sort.1 { "DESC" } else { "ASC" });
+    let sql = format!("SELECT {COLS} FROM audit{where_sql} ORDER BY {sort_col} {order}, id {dir} LIMIT ? OFFSET ?");
     args.push(Sql::Integer(q.page_size as i64));
     args.push(Sql::Integer(((q.page - 1) * q.page_size) as i64));
     let mut st = conn.prepare(&sql).map_err(e)?;
@@ -158,7 +159,7 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

@@ -12,7 +12,7 @@ switched on by Studio, Strapi or the public site when a deployment is ready:
 - the **visitors' routes** (C5): cookie consent, search statistics, captcha, the four form inboxes with personal data and files
   encrypted at rest and mail sent over SMTP, and the site assistant.
 
-One small Rust binary (axum; SQLite compiled into it; rustls for mail and model calls).
+One small Rust binary (axum; SQLite compiled into it, or Postgres in production; rustls for mail and model calls).
 
 ```sh
 cargo build --release
@@ -46,7 +46,7 @@ public-site's `PUBLIC_CONTROL_URL` when that is set (it is a visitors' route, be
 
 ## Configuration
 
-Flags: `--db control.db` (the SQLite file), `--port 1400`, `--host 127.0.0.1` (the address it listens on: loopback unless told
+Flags: `--db control.db` (the SQLite file; see Database for Postgres), `--port 1400`, `--host 127.0.0.1` (the address it listens on: loopback unless told
 otherwise, so give `0.0.0.0` in a container or when a proxy on another host reaches it),
 `--token-ttl 900` (seconds a signed-in user's token lives), and for sessions `--session-idle 28800` (a session nobody refreshed for this long
 ends), `--session-max 86400` (a session ends this long after it began, however busy), `--refresh-grace 20` (the refresh token that was just
@@ -56,6 +56,7 @@ Everything else is an environment variable:
 
 | Variable | What it does | Without it |
 |---|---|---|
+| `WEBX_CONTROL_DATABASE_URL` | `postgres://<user>:<password>@<host>:5432/<database>`: the database is Postgres instead of the `--db` file, in the schema `webx_control` (or the one `?schema=<name>` names). See Database | the SQLite file `--db` names |
 | `WEBX_CONTROL_SERVICE_TOKEN` | the bearer token of `/internal/*`: Studio, Strapi's dashboards, the workers and the migration tools | the internal API is off (503) |
 | `WEBX_CONTROL_ADMIN_TOKEN` | the bearer token of `/admin/*` (tenants, users) | the admin API is off (503) |
 | `WEBX_CONTROL_AUTH_TOKEN` | the **broker credential**, held by Studio alone: the only thing that makes a person's token or session (`/internal/token`, `/internal/sessions`, `/internal/engine-token`). Must differ from every other token here | `/internal/token` takes the service token as it always did; the session routes are off (503) |
@@ -74,8 +75,27 @@ Everything else is an environment variable:
 
 Run it in Docker with `docker compose --profile control up -d --build` (the `webx-control` service in `../docker-compose.yml`, an image built
 from `./Dockerfile`, the database on the `control-data` volume). Put it behind the reverse proxy that serves the public sites:
-the per-address limits key on the `X-Forwarded-For` entry that proxy adds (`WEBX_TRUSTED_PROXIES`). The database is one SQLite file: back it up by copying it while the
-service is stopped, or with `sqlite3 control.db ".backup copy.db"`.
+the per-address limits key on the `X-Forwarded-For` entry that proxy adds (`WEBX_TRUSTED_PROXIES`). On SQLite the database is one file: back it
+up by copying it while the service is stopped, or with `sqlite3 control.db ".backup copy.db"`.
+
+### Database (decision D3)
+
+SQLite by default, for development and CI: the file `--db` names. In production, Postgres: set `WEBX_CONTROL_DATABASE_URL` (in the
+environment, so the password is not on the command line; add `?sslmode=require` when the database is not on your private network).
+The code is the same for both: every query goes through `src/db.rs`, which keeps rusqlite's calls on top of sqlx and handles what
+differs between the two (it is the same file in `rust-engine`, and CI checks that). The control plane keeps to its own schema,
+`webx_control` unless the address ends `?schema=<name>`, so it can share a database with the Rust engine (`webx_engine`) and with
+Strapi, whose nightly `pg_dump` (the `db-backup` service) then covers it too. It makes the schema when it is missing; a role that
+owns an existing schema needs no other right (`CREATE ROLE webx_control LOGIN PASSWORD '...'; CREATE SCHEMA webx_control
+AUTHORIZATION webx_control;`). Run one instance per schema: the captchas and rate limits are kept in memory, and the service uses one
+connection at a time, as it did with its SQLite file.
+
+Moving a deployment from its SQLite file to Postgres: stop the service, then
+`WEBX_CONTROL_DATABASE_URL=postgres://... webx-control copy-db --from control.db`, then start it with the variable set. The file is
+brought up to this version first, and the schema must be empty (a second copy is refused). Rows keep their ids and order, and the
+signing key and everything encrypted come over as they are, so keep `WEBX_PII_KEY` and `WEBX_CONTROL_SECRET_KEY` unchanged. The file
+is left as it was: going back is unsetting the variable (anything written to Postgres since is not in it). In Docker:
+`docker compose run --rm -e WEBX_CONTROL_DATABASE_URL=... webx-control copy-db --from /data/control.db`.
 
 ## Visitors' routes (C5, decision D12)
 
@@ -488,7 +508,7 @@ the key set now lists both, new tokens are signed with the new key, old ones sti
 refused. **If a key leaks, skip the wait**: set a new `WEBX_CONTROL_SIGNING_KEY`, leave `..._PREVIOUS` unset, restart. Every
 outstanding access token dies, and people are not signed out: a refresh token is an opaque value kept in the database, so the next
 refresh signs a new token with the new key. A key that control made and kept in its database stays in the file after you move to a
-key from the environment: remove it (`sqlite3 control.db "DELETE FROM signing_key"`, with the service stopped) once nothing needs the
+key from the environment: remove it (`DELETE FROM signing_key`, in `sqlite3 control.db` with the service stopped, or in Postgres) once nothing needs the
 word `database` any more, and in any case when the database file itself may have been read.
 
 `node tools/identity-test.mjs` and `node tools/sessions-test.mjs` check all of this on the real binary, verifying the tokens with
@@ -566,7 +586,12 @@ node tools/sessions-test.mjs                               # sign-in decisions, 
 node tools/migrate-users-test.mjs                          # copying Strapi's users, sign-in settings and custom roles here, against a fake Strapi
 node tools/mfa-test.mjs                                    # the second factor: enroll scope, codes at sign-in, replay, lock, recovery codes, copying Studio's
 node tools/assist-test.mjs                                 # the assistant: retrieval, answers with sources, the model's failures, simplify/translate/find
+node tools/copy-db-test.mjs                                # a SQLite deployment copied into Postgres answers the same (needs WEBX_TEST_DATABASE_URL)
 ```
+
+On Postgres (decision D3): `WEBX_TEST_DATABASE_URL=postgres://... cargo test` runs every unit test there, each in a schema of its
+own that is dropped afterwards; with `WEBX_CONTROL_DATABASE_URL=postgres://...?schema={db}` the tool tests above run unchanged, the
+`{db}` becoming a schema named after each `--db` file. CI does both, after the SQLite runs.
 
 `parity-test` compares the tenant list and `resolve` for every tenant in both
 locales with the reference (a live Strapi in CI) and exercises the admin API.
@@ -579,5 +604,4 @@ engine workflow).
 
 Identity and login (C4), bookkeeping such as the audit log, releases and
 reviews (C3), the rest of the visitors' runtime routes (C5: the assistant, search statistics, captcha, forms), and Studio reading the tenant
-registry from here for its own routing. The database file is one SQLite file;
-Postgres for production is decision D3.
+registry from here for its own routing. Postgres for production (decision D3) is built: see Database.

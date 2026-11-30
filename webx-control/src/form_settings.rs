@@ -4,7 +4,8 @@
 //! setting them; one that sets nothing gets what Strapi gave: the prefix "DGA" and WEBX_COMPLAINT_NOTIFY_EMAIL.
 //!
 //!   GET|PUT|DELETE /admin/tenants/<key>/forms   {refPrefix, notifyEmail}   (main.rs, the admin token)
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 
 pub const DDL: &str = "
@@ -31,7 +32,7 @@ impl Settings {
     }
 }
 
-fn e(err: rusqlite::Error) -> String {
+fn e(err: crate::db::Error) -> String {
     err.to_string()
 }
 
@@ -114,7 +115,7 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

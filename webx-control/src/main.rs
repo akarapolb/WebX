@@ -6,6 +6,9 @@
 //!
 //!   webx-control [--db control.db] [--port 1400] [--host 127.0.0.1]   (admin API needs WEBX_CONTROL_ADMIN_TOKEN)
 //!   webx-control import --snapshot ../rust-engine/snapshot/snapshot.json [--db control.db]
+//!   webx-control copy-db --from control.db                 copies a SQLite database into WEBX_CONTROL_DATABASE_URL's empty schema
+//!   --db is a SQLite file; WEBX_CONTROL_DATABASE_URL=postgres://... takes its place with Postgres (decision D3, db.rs), in the
+//!   schema `webx_control` unless the address ends `?schema=<name>` (`{db}` there: a name made from --db, see db::target)
 //!
 //! Public (no auth):
 //!   GET /api/tenants/keys                        -> {data: [{key, engine, publicTemplate}]}
@@ -33,6 +36,7 @@
 //!   webx-control keygen                                     prints 32 random bytes, base64: a WEBX_CONTROL_SIGNING_KEY or WEBX_CONTROL_SECRET_KEY
 
 mod assist;
+mod db;
 mod audit;
 mod files;
 mod form_settings;
@@ -69,7 +73,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 struct App {
-    conn: Mutex<rusqlite::Connection>,
+    conn: Mutex<crate::db::Connection>,
     /// SHA-256 of the admin token; None switches the admin API off
     admin: Option<[u8; 32]>,
     /// SHA-256 of the service token Studio's governance uses for /internal/*; None switches it off
@@ -394,7 +398,7 @@ async fn contact_message_submit(State(app): State<Shared>, headers: HeaderMap, R
 /// Queue the mails a new form row calls for (outbox.rs). `plain` is what was stored, with the personal data in the clear; `stored`
 /// is the row as the database made it (the reference or username). A mail that cannot be queued is logged and never fails
 /// the visitor's submission.
-fn queue_mail(app: &App, conn: &rusqlite::Connection, cipher: &pii::Pii, collection: &str, plain: &serde_json::Map<String, Value>, stored: &Value) {
+fn queue_mail(app: &App, conn: &crate::db::Connection, cipher: &pii::Pii, collection: &str, plain: &serde_json::Map<String, Value>, stored: &Value) {
     let mut row = plain.clone();
     for f in ["ref", "username", "tenantKey"] {
         if let Some(v) = stored.get(f) {
@@ -745,7 +749,7 @@ fn rate_limited_to(app: &App, route: &str, headers: &HeaderMap, limit: u32) -> R
 /// The workspace a visitors' route files its data under, or reads it from: the one named by ?tenant= (matched lower-cased, as
 /// Strapi does), and the first tenant when the request names none. A key no tenant has is a 404 (decision D9): never filed under,
 /// or answered from, another workspace.
-fn tenant_for(conn: &rusqlite::Connection, raw: Option<&str>) -> Result<String, Response> {
+fn tenant_for(conn: &crate::db::Connection, raw: Option<&str>) -> Result<String, Response> {
     match query_param_exact(raw, "tenant").filter(|t| !t.is_empty()).map(|t| t.to_lowercase()) {
         Some(k) if matches!(registry::get(conn, &k), Ok(Some(_))) => Ok(k),
         Some(_) => Err(not_found()),
@@ -907,7 +911,7 @@ async fn admin(State(app): State<Shared>, method: axum::http::Method, headers: H
                 Ok(None) => return not_found(),
                 Err(m) => return fail(m),
             }
-            let show = |conn: &rusqlite::Connection| match form_settings::get(conn, key) {
+            let show = |conn: &crate::db::Connection| match form_settings::get(conn, key) {
                 Ok(s) => Json(json!({"data": s.to_json()})).into_response(),
                 Err(m) => fail(m),
             };
@@ -955,7 +959,7 @@ async fn admin(State(app): State<Shared>, method: axum::http::Method, headers: H
     }
 }
 
-fn identities_response(conn: &rusqlite::Connection, user_id: i64) -> Response {
+fn identities_response(conn: &crate::db::Connection, user_id: i64) -> Response {
     match sessions::identities_of(conn, user_id) {
         Ok(l) => Json(json!({"data": l.iter().map(|i| json!({"issuer": i.issuer, "subject": i.subject, "linkedBy": i.linked_by, "createdAt": i.created_at})).collect::<Vec<_>>()})).into_response(),
         Err(m) => fail(m),
@@ -1533,12 +1537,55 @@ fn seconds_arg(name: &str, default: &str) -> i64 {
     arg(name, default).parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| panic!("--{name} must be a whole number of seconds, more than 0"))
 }
 
+/// The control plane's database (a SQLite file, or Postgres: decision D3), with every table its parts keep made or brought up
+/// to date.
+fn open_database(target: &str) -> Result<db::Connection, String> {
+    let conn = registry::open(target)?;
+    let batch = |ddl: &str| conn.execute_batch(ddl).map_err(|e| e.to_string());
+    batch(audit::DDL)?;
+    records::init(&conn)?;
+    batch(identity::DDL)?;
+    identity::migrate(&conn)?;
+    batch(sessions::DDL)?;
+    sessions::migrate(&conn)?;
+    batch(mfa::DDL)?;
+    mfa::migrate(&conn)?;
+    batch(jobs::DDL)?;
+    batch(schedules::DDL)?;
+    batch(search_stats::DDL)?;
+    batch(files::DDL)?;
+    batch(outbox::DDL)?;
+    batch(form_settings::DDL)?;
+    Ok(conn)
+}
+
 #[tokio::main]
 async fn main() {
-    let db = arg("db", "control.db");
+    // a Postgres address comes from the environment, so its password is not on the command line for others to see
+    let db = db::target(env_nonempty("WEBX_CONTROL_DATABASE_URL"), &arg("db", "control.db"));
+    let db_shown = db::redacted(&db);
     if std::env::args().nth(1).as_deref() == Some("keygen") {
         // 32 random bytes, base64: a WEBX_CONTROL_SIGNING_KEY, or a WEBX_CONTROL_SECRET_KEY (run it once for each)
         println!("{}", identity::new_seed().unwrap_or_else(|e| panic!("{e}")));
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("copy-db") {
+        // moving a deployment from its SQLite file to Postgres: the file is brought up to this version first, the tables made in
+        // the (empty) schema, then every row copied with its ids
+        let from = arg("from", "");
+        if from.is_empty() || !std::path::Path::new(&from).exists() {
+            panic!("copy-db: --from <the SQLite file to copy> is required, and must exist");
+        }
+        if !db::is_postgres_url(&db) {
+            panic!("copy-db: set WEBX_CONTROL_DATABASE_URL to the Postgres database to copy into");
+        }
+        let source = open_database(&from).unwrap_or_else(|e| panic!("{from}: {e}"));
+        let target = open_database(&db).unwrap_or_else(|e| panic!("{db_shown}: {e}"));
+        let done = db::copy(&source, &target).unwrap_or_else(|e| panic!("copy-db: {e}"));
+        for (t, n) in &done {
+            eprintln!("[webx-control] {t}: {n} row(s)");
+        }
+        eprintln!("[webx-control] copied {} row(s) in {} table(s) from {from} into {db_shown}", done.iter().map(|(_, n)| n).sum::<usize>(), done.len());
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("import") {
@@ -1547,25 +1594,11 @@ async fn main() {
         let snap: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
         let conn = registry::open(&db).unwrap_or_else(|e| panic!("{e}"));
         let n = registry::import(&conn, &snap, &now_iso()).unwrap_or_else(|e| panic!("{e}"));
-        eprintln!("[webx-control] imported {n} tenant(s) from {path} into {db}");
+        eprintln!("[webx-control] imported {n} tenant(s) from {path} into {db_shown}");
         return;
     }
     let port: u16 = arg("port", "1400").parse().expect("--port");
-    let conn = registry::open(&db).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(audit::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(records::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(identity::DDL).unwrap_or_else(|e| panic!("{e}"));
-    identity::migrate(&conn).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(sessions::DDL).unwrap_or_else(|e| panic!("{e}"));
-    sessions::migrate(&conn).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(mfa::DDL).unwrap_or_else(|e| panic!("{e}"));
-    mfa::migrate(&conn).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(jobs::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(schedules::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(search_stats::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(files::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(outbox::DDL).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute_batch(form_settings::DDL).unwrap_or_else(|e| panic!("{e}"));
+    let conn = open_database(&db).unwrap_or_else(|e| panic!("{e}"));
     let keys = identity::Keys::load(&conn, env_nonempty("WEBX_CONTROL_SIGNING_KEY").as_deref(), env_nonempty("WEBX_CONTROL_SIGNING_KEY_PREVIOUS").as_deref()).unwrap_or_else(|e| panic!("{e}"));
     // trimmed: spaces at either end can never be sent (HTTP drops them from a header), so they are not part of a credential, and two
     // values that differ only there are the same credential
@@ -1652,6 +1685,6 @@ async fn main() {
     // the loopback address unless told otherwise: in a container, or behind a proxy on another host, give --host 0.0.0.0
     let host: std::net::IpAddr = arg("host", "127.0.0.1").parse().unwrap_or_else(|_| panic!("--host must be an IP address"));
     let listener = tokio::net::TcpListener::bind((host, port)).await.unwrap_or_else(|e| panic!("bind {host}:{port}: {e}"));
-    eprintln!("[webx-control] http://{host}:{port} ({n} tenant(s) in {db}; admin API {}, internal API {}, forms {}, mail {}, assistant {}; {})", if admin_hash.is_some() { "on" } else { "off" }, if service_hash.is_some() { "on" } else { "off" }, if pii_on { "on" } else { "off: set WEBX_PII_KEY" }, if mail_on { "on" } else { "queued only: set WEBX_SMTP_URL" }, if state_for_log.assist.ask.is_some() { "answers by LLM" } else { "quotes only: set LITELLM_URL" }, if state_for_log.proxies == 0 { "X-Forwarded-For ignored: callers are counted at the connecting address".to_string() } else { format!("{} proxy hop(s) trusted for X-Forwarded-For: set WEBX_TRUSTED_PROXIES=0 if none is in front", state_for_log.proxies) });
+    eprintln!("[webx-control] http://{host}:{port} ({n} tenant(s) in {db_shown}; admin API {}, internal API {}, forms {}, mail {}, assistant {}; {})", if admin_hash.is_some() { "on" } else { "off" }, if service_hash.is_some() { "on" } else { "off" }, if pii_on { "on" } else { "off: set WEBX_PII_KEY" }, if mail_on { "on" } else { "queued only: set WEBX_SMTP_URL" }, if state_for_log.assist.ask.is_some() { "answers by LLM" } else { "quotes only: set LITELLM_URL" }, if state_for_log.proxies == 0 { "X-Forwarded-For ignored: callers are counted at the connecting address".to_string() } else { format!("{} proxy hop(s) trusted for X-Forwarded-For: set WEBX_TRUSTED_PROXIES=0 if none is in front", state_for_log.proxies) });
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await.unwrap();
 }

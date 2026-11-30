@@ -1,6 +1,8 @@
 //! The tenant registry: which organisations exist, which content engine each
-//! uses, and what the public site shows about them. SQLite, one row per tenant.
-use rusqlite::{params, Connection, OptionalExtension};
+//! uses, and what the public site shows about them. One row per tenant, in the
+//! control plane's database (SQLite, or Postgres in production: decision D3, db.rs).
+use crate::db::{Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 
 pub const ENGINES: [&str; 3] = ["strapi", "wordpress", "rust"];
@@ -23,19 +25,29 @@ fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
 }
 
-pub fn open(path: &str) -> Result<Connection, String> {
-    let fresh = path == ":memory:" || !std::path::Path::new(path).exists();
-    let conn = Connection::open(path).map_err(e)?;
-    if fresh {
+/// The Postgres schema the control plane works in when its address names none (decision D3: it can share a database
+/// with the Rust engine, which keeps to its own).
+pub const SCHEMA: &str = "webx_control";
+
+/// The control plane's database: a SQLite file (created when missing), `:memory:`, or a `postgres://` address.
+pub fn open(target: &str) -> Result<Connection, String> {
+    let conn = Connection::open(target, SCHEMA).map_err(|x| format!("{}: {x}", crate::db::redacted(target)))?;
+    init(&conn)?;
+    Ok(conn)
+}
+
+/// The registry's table in a new database; an existing one must be this version.
+pub fn init(conn: &Connection) -> Result<(), String> {
+    if !conn.has_table("tenants").map_err(e)? {
         conn.execute_batch(DDL).map_err(e)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {VERSION};")).map_err(e)?;
+        conn.set_user_version(VERSION).map_err(e)?;
     } else {
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
+        let v = conn.user_version().map_err(e)?;
         if v != VERSION {
             return Err(format!("registry: unsupported database version {v} (expected {VERSION})"));
         }
     }
-    Ok(conn)
+    Ok(())
 }
 
 pub fn valid_key(k: &str) -> bool {
@@ -164,7 +176,9 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        open(":memory:").unwrap()
+        let c = crate::db::test_db();
+        init(&c).unwrap();
+        c
     }
     const NOW: &str = "2026-01-01T00:00:00.000Z";
 

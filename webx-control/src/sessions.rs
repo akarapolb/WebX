@@ -27,7 +27,8 @@ use crate::mfa;
 use crate::roles;
 use crate::secrets::SecretKey;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -97,8 +98,8 @@ const PENDING_SECS: i64 = 300;
 /// Idempotent, and in one transaction.
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(e)?;
-    let exists = tx.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workspace_identity'", [], |r| r.get::<_, i64>(0)).map_err(e)? > 0;
-    let has_mode = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('workspace_identity') WHERE name='mode'", [], |r| r.get::<_, i64>(0)).map_err(e)? > 0;
+    let cols = tx.columns("workspace_identity").map_err(e)?;
+    let (exists, has_mode) = (!cols.is_empty(), cols.iter().any(|c| c == "mode"));
     if exists && !has_mode {
         tx.execute_batch(&format!(
             "ALTER TABLE workspace_identity RENAME TO workspace_identity_step2;
@@ -112,10 +113,9 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.execute_batch(WORKSPACE_IDENTITY).map_err(e)?;
     }
     // sessions made before step 4 had no scope: they were all full
-    let has_scope = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='scope'", [], |r| r.get::<_, i64>(0)).map_err(e)? > 0;
-    let has_sessions = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('sessions')", [], |r| r.get::<_, i64>(0)).map_err(e)? > 0;
-    if has_sessions && !has_scope {
-        tx.execute("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'", []).map_err(e)?;
+    let cols = tx.columns("sessions").map_err(e)?;
+    if !cols.is_empty() && !cols.iter().any(|c| c == "scope") {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'").map_err(e)?;
     }
     tx.commit().map_err(e)
 }
@@ -171,8 +171,8 @@ impl From<&str> for Refusal {
         Refusal::from(m.to_string())
     }
 }
-impl From<rusqlite::Error> for Refusal {
-    fn from(m: rusqlite::Error) -> Refusal {
+impl From<crate::db::Error> for Refusal {
+    fn from(m: crate::db::Error) -> Refusal {
         Refusal::from(m.to_string())
     }
 }
@@ -641,7 +641,7 @@ fn access_for(keys: &Keys, cfg: &Config, user: &User, s: &Session, now: i64) -> 
 
 /// End the sessions matching `filter` (an SQL condition on the `sessions` table, with `args` as ?1, ?2, ...) that are not yet over,
 /// writing a `revoke` row for each. Returns how many.
-fn end_where(conn: &Connection, now: i64, filter: &str, args: &[&dyn rusqlite::ToSql], reason: &str, actor: &str) -> Result<usize, String> {
+fn end_where(conn: &Connection, now: i64, filter: &str, args: &[&dyn crate::db::ToSql], reason: &str, actor: &str) -> Result<usize, String> {
     let sql = format!("SELECT id, user_id, tenant_key FROM sessions WHERE revoked_at IS NULL AND ({filter})");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let rows = st.query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
@@ -900,13 +900,10 @@ fn open_session(conn: &Connection, keys: &Keys, cfg: &Config, req: &SignIn, deci
     tx.execute("DELETE FROM sessions WHERE absolute_expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?1)", [now - 7 * 86_400])?;
     let (user_id, created) = match &decision.user {
         Some(u) => (u.id, false),
-        None => {
-            tx.execute("INSERT INTO users(email, name, disabled, super_admin, created_at, updated_at) VALUES (?1, NULL, 0, 0, ?2, ?2)", params![req.email, stamp(now)])?;
-            (tx.last_insert_rowid(), true)
-        }
+        None => (tx.query_row("INSERT INTO users(email, name, disabled, super_admin, created_at, updated_at) VALUES (?1, NULL, 0, 0, ?2, ?2) RETURNING id", params![req.email, stamp(now)], |r| r.get(0))?, true),
     };
     if let Some((tenant, role)) = &decision.add_membership {
-        tx.execute("INSERT OR IGNORE INTO memberships(user_id, tenant_key, role) VALUES (?1,?2,?3)", params![user_id, tenant, role])?;
+        tx.execute("INSERT INTO memberships(user_id, tenant_key, role) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING", params![user_id, tenant, role])?;
     }
     if let Some(by) = decision.link_by {
         tx.execute("INSERT INTO identities(issuer, subject, user_id, linked_by, created_at) VALUES (?1,?2,?3,?4,?5)", params![req.issuer, req.subject, user_id, by, stamp(now)])?;
@@ -1383,7 +1380,7 @@ mod tests {
         put_policy(c, None, tenant, &body, now)
     }
     fn tables() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(audit::DDL).unwrap();
         c.execute_batch(identity::DDL).unwrap();
         c.execute_batch(DDL).unwrap();
@@ -2026,7 +2023,7 @@ mod tests {
         let (first, sid) = (s["refreshToken"].as_str().unwrap().to_string(), s["sessionId"].as_str().unwrap().to_string());
         // a user whose id no longer makes a token (a workspace key that is not valid cannot be signed): force the failure
         c.execute("UPDATE sessions SET tenant_key='NOT A KEY' WHERE id=?1", [&sid]).unwrap();
-        c.execute("INSERT OR IGNORE INTO memberships(user_id, tenant_key, role) SELECT user_id, 'NOT A KEY', 'x' FROM sessions WHERE id=?1", [&sid]).unwrap();
+        c.execute("INSERT INTO memberships(user_id, tenant_key, role) SELECT user_id, 'NOT A KEY', 'x' FROM sessions WHERE id=?1 ON CONFLICT DO NOTHING", [&sid]).unwrap();
         assert!(refresh(&c, &k, &cfg, &first, T0 + 5).is_err());
         let hash: Vec<u8> = c.query_row("SELECT refresh_hash FROM sessions WHERE id=?1", [&sid], |r| r.get(0)).unwrap();
         assert_eq!(hash, sha(first.split_once('.').unwrap().1), "still the person's own refresh token");
@@ -2187,7 +2184,7 @@ mod tests {
 
     #[test]
     fn a_table_from_step_two_is_brought_up_to_date_and_comes_out_legacy() {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(audit::DDL).unwrap();
         c.execute_batch(identity::DDL).unwrap();
         c.execute_batch(DDL).unwrap();
@@ -2199,7 +2196,7 @@ mod tests {
         assert_eq!((p.mode.as_str(), p.issuer.as_deref(), p.allow_jit, p.jit_role.as_deref(), p.require_verified_email, p.mfa_required), ("legacy", Some(DGA), true, Some("viewer"), false, false));
         // and the new table takes what the old one could not
         put_policy(&c, None, "pea", &json!({}), T0).unwrap();
-        assert_eq!(count(&c, "SELECT COUNT(*) FROM sqlite_master WHERE name='workspace_identity_step2'"), 0);
+        assert!(!c.has_table("workspace_identity_step2").unwrap());
     }
 
     // ---------------------------------------------------------------- step 4: the second factor

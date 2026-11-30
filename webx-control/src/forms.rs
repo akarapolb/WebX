@@ -6,7 +6,7 @@
 //! store (records.rs) under the collections named here.
 use crate::pii::{self, Pii};
 use crate::records;
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Map, Value};
 
 pub const COLLECTIONS: [&str; 4] = ["complaint", "application", "registration", "contact-message"];
@@ -186,8 +186,8 @@ mod tests {
     const NOW: &str = "2026-11-25T10:00:00.000Z";
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(records::DDL).unwrap();
+        let c = crate::db::test_db();
+        records::init(&c).unwrap();
         c
     }
 

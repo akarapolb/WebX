@@ -7,7 +7,7 @@
 //! recipient, subject and text are personal data, so they are **encrypted while they wait** and wiped once the mail is sent:
 //! what stays is the kind, the workspace, and the times.
 use crate::pii::Pii;
-use rusqlite::{types::Value as Sql, Connection};
+use crate::db::{Value as Sql, Connection};
 use serde_json::{json, Value};
 
 pub const DDL: &str = "
@@ -110,7 +110,7 @@ pub fn enqueue(conn: &Connection, p: &Pii, m: &Mail, now_ms: i64) -> Result<Stri
     let doc = crate::records::new_document_id();
     conn.execute(
         "INSERT INTO outbox(document_id, kind, tenant_key, to_addr, subject, body, created_ms, next_try_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
-        rusqlite::params![doc, m.kind, m.tenant_key, p.encrypt(&m.to)?, p.encrypt(&m.subject)?, p.encrypt(&m.text)?, now_ms],
+        crate::params![doc, m.kind, m.tenant_key, p.encrypt(&m.to)?, p.encrypt(&m.subject)?, p.encrypt(&m.text)?, now_ms],
     )
     .map_err(e)?;
     Ok(doc)
@@ -130,7 +130,7 @@ pub fn due(conn: &Connection, p: &Pii, now_ms: i64, limit: usize) -> Result<Vec<
         .prepare("SELECT id, to_addr, subject, body, attempts FROM outbox WHERE sent_ms IS NULL AND attempts < ?1 AND next_try_ms <= ?2 ORDER BY next_try_ms, id LIMIT ?3")
         .map_err(e)?;
     let rows = st
-        .query_map(rusqlite::params![MAX_ATTEMPTS, now_ms, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))
+        .query_map(crate::params![MAX_ATTEMPTS, now_ms, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))
         .map_err(e)?;
     let mut out = vec![];
     for r in rows {
@@ -142,7 +142,7 @@ pub fn due(conn: &Connection, p: &Pii, now_ms: i64, limit: usize) -> Result<Vec<
 
 /// Sent: the recipient, subject and text are wiped; the kind, workspace and times stay.
 pub fn mark_sent(conn: &Connection, id: i64, now_ms: i64) -> Result<(), String> {
-    conn.execute("UPDATE outbox SET sent_ms = ?1, to_addr = '', subject = '', body = '', last_error = NULL WHERE id = ?2", rusqlite::params![now_ms, id]).map_err(e)?;
+    conn.execute("UPDATE outbox SET sent_ms = ?1, to_addr = '', subject = '', body = '', last_error = NULL WHERE id = ?2", crate::params![now_ms, id]).map_err(e)?;
     Ok(())
 }
 
@@ -158,7 +158,7 @@ pub fn mark_failed(conn: &Connection, id: i64, error: &str, now_ms: i64) -> Resu
     let wait = (60_000i64 << attempts.min(6)).min(60 * 60 * 1000);
     conn.execute(
         "UPDATE outbox SET attempts = attempts + 1, next_try_ms = ?1, last_error = ?2 WHERE id = ?3",
-        rusqlite::params![now_ms + wait, scrub(error).chars().take(300).collect::<String>(), id],
+        crate::params![now_ms + wait, scrub(error).chars().take(300).collect::<String>(), id],
     )
     .map_err(e)?;
     Ok(())
@@ -166,7 +166,7 @@ pub fn mark_failed(conn: &Connection, id: i64, error: &str, now_ms: i64) -> Resu
 
 /// Drop mails given up on more than a week ago (they still hold encrypted personal data).
 pub fn purge(conn: &Connection, now_ms: i64) -> Result<usize, String> {
-    conn.execute("DELETE FROM outbox WHERE sent_ms IS NULL AND attempts >= ?1 AND next_try_ms < ?2", rusqlite::params![MAX_ATTEMPTS, now_ms - GIVE_UP_KEPT_MS]).map_err(e)
+    conn.execute("DELETE FROM outbox WHERE sent_ms IS NULL AND attempts >= ?1 AND next_try_ms < ?2", crate::params![MAX_ATTEMPTS, now_ms - GIVE_UP_KEPT_MS]).map_err(e)
 }
 
 /// What an operator sees: counts, and the recent rows without any address or text.
@@ -177,7 +177,7 @@ pub fn summary(conn: &Connection, tenant: Option<&str>, limit: usize) -> Result<
     };
     let count = |extra: &str| -> Result<i64, String> {
         let sql = format!("SELECT COUNT(*) FROM outbox{}{extra}", if cond.is_empty() && !extra.is_empty() { " WHERE 1=1" } else { cond });
-        conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)
+        conn.query_row(&sql, crate::db::params_from_iter(args.iter()), |r| r.get(0)).map_err(e)
     };
     let total = count("")?;
     let sent = count(" AND sent_ms IS NOT NULL")?;
@@ -186,7 +186,7 @@ pub fn summary(conn: &Connection, tenant: Option<&str>, limit: usize) -> Result<
         .prepare(&format!("SELECT document_id, kind, tenant_key, created_ms, attempts, last_error, sent_ms FROM outbox{cond} ORDER BY id DESC LIMIT {limit}"))
         .map_err(e)?;
     let rows = st
-        .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+        .query_map(crate::db::params_from_iter(args.iter()), |r| {
             Ok(json!({"documentId": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "tenantKey": r.get::<_, Option<String>>(2)?, "createdMs": r.get::<_, i64>(3)?, "attempts": r.get::<_, i64>(4)?, "lastError": r.get::<_, Option<String>>(5)?, "sentMs": r.get::<_, Option<i64>>(6)?}))
         })
         .map_err(e)?;
@@ -204,7 +204,7 @@ mod tests {
     const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

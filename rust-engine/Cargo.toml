@@ -12,8 +12,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 # preserve_order: answers keep Strapi's own key order, so builds come out byte-identical
 serde_json = { version = "1", features = ["preserve_order"] }
 tower-http = { version = "0.5", features = ["fs"] }
-# the engine's own durable store (docs/target-architecture.md, track R2); bundled = no system SQLite needed
-rusqlite = { version = "0.32", features = ["bundled"] }
+# the engine's own durable store (docs/target-architecture.md, track R2): SQLite (bundled, no system SQLite needed), or
+# Postgres in production (decision D3), through one API, src/db.rs (the same file as webx-control's)
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "sqlite"] }
 # R3 write API: random ids and tokens, token hashes
 sha2 = "0.10"
 getrandom = "0.2"

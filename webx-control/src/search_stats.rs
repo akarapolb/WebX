@@ -3,7 +3,7 @@
 //! with how often it was searched, how many results the last time, and how often it found nothing. It never stores who searched
 //! (no address, user agent, cookie or path), and drops a query that looks like personal data instead of storing it.
 use crate::records::Query;
-use rusqlite::{params_from_iter, types::Value as Sql, Connection};
+use crate::db::{params_from_iter, Value as Sql, Connection};
 use serde_json::{json, Value};
 
 pub const DDL: &str = "
@@ -93,7 +93,7 @@ pub fn log(conn: &Connection, tenant_key: &str, query: &str, locale: &str, resul
     let changed = conn
         .execute(
             "UPDATE search_stats SET count = count + 1, results = ?1, zero_count = zero_count + ?2, last_at = ?3, updated_at = ?3 WHERE tenant_key = ?4 AND locale = ?5 AND query = ?6",
-            rusqlite::params![results, zero, now, tenant_key, locale, query],
+            crate::params![results, zero, now, tenant_key, locale, query],
         )
         .map_err(e)?;
     if changed > 0 {
@@ -105,13 +105,13 @@ pub fn log(conn: &Connection, tenant_key: &str, query: &str, locale: &str, resul
     }
     conn.execute(
         "INSERT INTO search_stats(document_id, tenant_key, locale, query, count, results, zero_count, last_at, created_at, updated_at) VALUES (?1,?2,?3,?4,1,?5,?6,?7,?7,?7)",
-        rusqlite::params![crate::records::new_document_id(), tenant_key, locale, query, results, zero, now],
+        crate::params![crate::records::new_document_id(), tenant_key, locale, query, results, zero, now],
     )
     .map_err(e)?;
     Ok(true)
 }
 
-fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+fn row_json(r: &crate::db::Row) -> crate::db::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?,
         "documentId": r.get::<_, String>(1)?,
@@ -141,7 +141,7 @@ pub fn list(conn: &Connection, q: &Query) -> Result<(Vec<Value>, usize), String>
         match (f.field.as_str(), f.op.as_str()) {
             ("tenantKey", "eq") => { wh.push("tenant_key = ?".into()); args.push(Sql::Text(f.value.clone())); }
             ("locale", "eq") => { wh.push("locale = ?".into()); args.push(Sql::Text(f.value.clone())); }
-            ("query", "contains") => { wh.push("query LIKE ? ESCAPE '\\'".into()); args.push(Sql::Text(like(&f.value))); }
+            ("query", "contains") => { wh.push(format!("query {} ? ESCAPE '\\'", conn.like())); args.push(Sql::Text(like(&f.value))); }
             (field, op) => return Err(format!("unsupported filter {field}:{op}")),
         }
     }
@@ -177,7 +177,7 @@ mod tests {
     const NOW: &str = "2026-11-25T10:00:00.000Z";
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch(DDL).unwrap();
         c
     }

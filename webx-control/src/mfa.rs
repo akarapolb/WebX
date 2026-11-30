@@ -15,7 +15,8 @@
 use crate::jobs;
 use crate::secrets::{self, SecretKey};
 use hmac::{Hmac, Mac};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -41,9 +42,9 @@ CREATE TABLE IF NOT EXISTS mfa(
 
 /// A table made before `removed_at` existed gets it (idempotent).
 pub fn migrate(conn: &Connection) -> Result<(), String> {
-    let has = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('mfa') WHERE name='removed_at'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? > 0;
-    if !has {
-        conn.execute("ALTER TABLE mfa ADD COLUMN removed_at INTEGER", []).map_err(|e| e.to_string())?;
+    let cols = conn.columns("mfa").map_err(|e| e.to_string())?;
+    if !cols.iter().any(|c| c == "removed_at") {
+        conn.execute_batch("ALTER TABLE mfa ADD COLUMN removed_at INTEGER").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -84,8 +85,8 @@ impl From<String> for MfaError {
         MfaError::Internal(m)
     }
 }
-impl From<rusqlite::Error> for MfaError {
-    fn from(m: rusqlite::Error) -> MfaError {
+impl From<crate::db::Error> for MfaError {
+    fn from(m: crate::db::Error) -> MfaError {
         MfaError::Internal(m.to_string())
     }
 }
@@ -224,7 +225,7 @@ fn load(conn: &Connection, user_id: i64) -> Result<Option<Factor>, String> {
         "SELECT enabled, secret, pending_secret, pending_at, last_step, recovery, legacy_recovery, failures, failures_since, removed_at FROM mfa WHERE user_id=?1",
         [user_id],
         |r| {
-            let list = |i: usize| -> rusqlite::Result<Vec<String>> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default()) };
+            let list = |i: usize| -> crate::db::Result<Vec<String>> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default()) };
             Ok(Factor { enabled: r.get(0)?, secret: r.get(1)?, pending_secret: r.get(2)?, pending_at: r.get(3)?, last_step: r.get(4)?, recovery: list(5)?, legacy_recovery: list(6)?, failures: r.get(7)?, failures_since: r.get(8)?, removed_at: r.get(9)? })
         },
     )
@@ -441,7 +442,7 @@ mod tests {
         SecretKey::from_base64(&STANDARD.encode([9u8; 32])).unwrap()
     }
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let c = crate::db::test_db();
         c.execute_batch("CREATE TABLE users(id INTEGER PRIMARY KEY);").unwrap();
         c.execute_batch(DDL).unwrap();
         c.execute("INSERT INTO users(id) VALUES (1), (2)", []).unwrap();

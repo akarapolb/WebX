@@ -1,4 +1,4 @@
-# webx-control: the WebX control plane (one Rust binary, one SQLite file).
+# webx-control: the WebX control plane (one Rust binary; one SQLite file, or Postgres with WEBX_CONTROL_DATABASE_URL).
 #   docker build -t webx-control ./webx-control
 #   docker run -p 1400:1400 -v control-data:/data -e WEBX_CONTROL_SERVICE_TOKEN=... -e WEBX_PII_KEY=... webx-control
 # See README.md, "Configuration", for every setting. The binary listens on 127.0.0.1 by default; this image gives it
