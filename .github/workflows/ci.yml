@@ -381,6 +381,10 @@ jobs:
             echo "::add-mask::$pw"
             echo "WP_APP_PASSWORD_${t^^}=$pw" >> "$GITHUB_ENV"
           done
+          # the administrator bootstrap.sh made, for the form privacy check (protecting stored files is theirs)
+          pw=$(wp user application-password create wpadmin forms-privacy --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_APP_PASSWORD_ADMIN=$pw" >> "$GITHUB_ENV"
       - name: Wait for Strapi to finish booting and seeding
         run: |
           for i in $(seq 1 90); do
@@ -404,6 +408,20 @@ jobs:
           CONFORMANCE_WP_OTHER_USER: royalsociety-editor
           CONFORMANCE_WP_OTHER_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ROYALSOCIETY }}
         run: node --import ./tests/setup/register.mjs --import tsx --test tests/conformance/wordpress.conformance.test.ts
+      # complaints, applications and contact messages, and the files sent with them, are not public
+      # (wordpress/mu-plugins/public-forms-privacy.php); a file stored the old way is protected
+      - name: Form submissions and their files are private
+        env:
+          WP_URL: http://localhost:8081
+          WP_ADMIN_USER: wpadmin
+          WP_ADMIN_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ADMIN }}
+          WP_MAIN_USER: orst-editor
+          WP_MAIN_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ORST }}
+          WP_OTHER_USER: royalsociety-editor
+          WP_OTHER_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ROYALSOCIETY }}
+          WP_EXEC: docker compose -f docker-compose.wordpress.yml exec -T wordpress
+          WP_CLI: docker compose -f docker-compose.wordpress.yml exec -T wp-cli wp --path=/var/www/html
+        run: node wordpress/tools/forms-privacy-test.mjs
       - if: failure()
         run: |
           $WP_COMPOSE logs --tail 120 wordpress wp-cli

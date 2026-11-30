@@ -247,11 +247,12 @@ and date, the post's times, and for a contact message the post's title as the se
 encrypted under its own key (`wordpress/mu-plugins/pii-crypto.php`): the tool decrypts them with `WEBX_WP_PII_KEY` and this service
 encrypts them again under `WEBX_PII_KEY`. A value WordPress never encrypted goes as it is; one that does not decrypt (the wrong key)
 stops the run, naming the post, before anything is written. Each complaint attachment and application résumé is downloaded from
-WordPress's media library and stored here, encrypted. A row's id is `wp-<collection>-<post id>`, not the bare post id Studio gives
+WordPress's own route, `/webx/v1/form-files/<id>` (decrypted for the tool's credentials, `wordpress/mu-plugins/public-forms-privacy.php`;
+from the media library's public address on a WordPress without that route) and stored here, encrypted. A row's id is `wp-<collection>-<post id>`, not the bare post id Studio gives
 WordPress's copy (Studio looks an id up here first), so the tool can be run again: what is here is skipped, and a post whose id another
 submission holds here stops its form rather than be skipped or deleted. `--dry-run` reads and decrypts and writes nothing; `--move`
-deletes each post from WordPress for good once its row is verified here, and then its file from WordPress's media library (WordPress
-serves an upload to anyone who has its URL; a file it refuses to delete is reported, to be deleted there). At the end it prints each
+deletes each post from WordPress for good once its row is verified here, and then its file (a file WordPress refuses to delete is
+reported, to be deleted there). At the end it prints each
 workspace's reference prefix (`orst: ORST`, `royalsociety: RS`) and the `PUT /admin/tenants/<key>/forms` that keeps it for new
 submissions; WordPress's application references read `<prefix>-APP-...` where new ones here read `<prefix>-JOB-...`.
 `node tools/migrate-wp-forms-test.mjs` runs it against the real binary and a fake WordPress.

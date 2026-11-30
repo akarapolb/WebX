@@ -30,16 +30,18 @@
 // already there under the id with another reference (a contact message: another time) is another submission, as when a WordPress
 // starts its ids again: its form stops there rather than skip the post or, with --move, delete it.
 //
-// Files: a complaint's attachment and an application's résumé are attachment ids. Each is looked up (/wp/v2/media), downloaded
-// from its source_url (without the credentials, which are WordPress's and not the file host's) and stored by webx-control,
-// encrypted, as migrate-forms.mjs stores Strapi's.
+// Files: a complaint's attachment and an application's résumé are attachment ids. Each is downloaded from WordPress's own route,
+// /webx/v1/form-files/<id> (wordpress/mu-plugins/public-forms-privacy.php: decrypted, for these credentials), and stored by
+// webx-control, encrypted, as migrate-forms.mjs stores Strapi's. On a WordPress without that route it is looked up in the media
+// library (/wp/v2/media) and downloaded from its source_url, without the credentials, which are WordPress's and not the file
+// host's.
 //
 //   --dry-run          read, decrypt (so it checks the key) and report; write nothing
 //   --move             after a row is safely in the control plane, delete its post from WordPress, for good (?force=true), and
-//                      then its file from WordPress's media library: an attachment or a résumé is personal data, and WordPress
-//                      serves its uploads to anyone who has the URL. A file already gone counts as deleted; one WordPress refuses
-//                      to delete is reported, to be deleted there by hand. Without --move, Studio lists a moved row twice until
-//                      WordPress's copy is deleted.
+//                      then its file: an attachment or a résumé is personal data, and WordPress keeps it once the row has moved
+//                      (a WordPress without public-forms-privacy.php serves it to anyone who has the URL). A file already gone
+//                      counts as deleted; one WordPress refuses to delete is reported, to be deleted there by hand. Without
+//                      --move, Studio lists a moved row twice until WordPress's copy is deleted.
 //   --default-tenant   the workspace of a post that has no wtenant term
 //
 // At the end it prints, per workspace, the prefix its WordPress reference numbers start with (orst: ORST, royalsociety: RS) and the
@@ -138,6 +140,17 @@ function toRow(post, collection, tenant, decrypt, warn) {
   return { id: post.id, doc, media };
 }
 
+/** The file name a Content-Disposition header gives: filename* (UTF-8, percent-encoded) when there is one, else filename. */
+function dispositionName(h) {
+  if (!h) return "";
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(h);
+  if (star) {
+    try { return decodeURIComponent(star[1].trim()); } catch { /* the plain one below */ }
+  }
+  const quoted = /filename\s*=\s*"([^"]*)"/i.exec(h) || /filename\s*=\s*([^;]+)/i.exec(h);
+  return quoted ? quoted[1].trim() : "";
+}
+
 /** ORST of ORST-CMP-2569-123456: what precedes the kind, the Buddhist year and the number. */
 function refParts(ref) {
   const p = typeof ref === "string" ? ref.split("-") : [];
@@ -213,7 +226,14 @@ async function main() {
     return j.data;
   }
 
-  async function carryFile(row, tenant, collection) {
+  /** A form's file and the name it was sent with. A WordPress with wordpress/mu-plugins/public-forms-privacy.php serves it at
+   * its own route, decrypted, to these credentials. One without that route (rest_no_route) still has it in the media library,
+   * at a public address: it is downloaded from there, without the credentials, which are WordPress's and not the file host's. */
+  async function fetchFile(row) {
+    const r = await wp(`/webx/v1/form-files/${row.media}`);
+    if (r.ok) return { bytes: Buffer.from(await r.arrayBuffer()), name: dispositionName(r.headers.get("content-disposition")) || `file-${row.media}` };
+    const j = await r.json().catch(() => null);
+    if (r.status !== 404 || j?.code !== "rest_no_route") throw new Error(`post ${row.id}: its file, media ${row.media}: HTTP ${r.status} ${j?.message ?? j?.code ?? ""}`.trim());
     const m = await wp(`/wp/v2/media/${row.media}?context=edit`);
     const source = m.ok ? (await m.json().catch(() => null))?.source_url : null;
     if (!source) throw new Error(`post ${row.id}: its file, media ${row.media}: ${m.ok ? "no source_url" : `HTTP ${m.status}`}`);
@@ -223,7 +243,11 @@ async function main() {
     try { name = decodeURIComponent(last) || "file"; } catch { name = last; }
     const got = await plain(url);
     if (!got.ok) throw new Error(`post ${row.id}: downloading ${name}: HTTP ${got.status}`);
-    const bytes = Buffer.from(await got.arrayBuffer());
+    return { bytes: Buffer.from(await got.arrayBuffer()), name };
+  }
+
+  async function carryFile(row, tenant, collection) {
+    const { bytes, name } = await fetchFile(row);
     const up = await control(`/files?name=${encodeURIComponent(name)}&tenant=${encodeURIComponent(tenant)}&collection=${collection}`, { method: "POST", body: bytes });
     const j = await up.json().catch(() => null);
     if (!up.ok) throw new Error(`post ${row.id}: storing ${name}: HTTP ${up.status} ${JSON.stringify(j)}`);
@@ -297,7 +321,7 @@ async function main() {
           const del = await wp(`/wp/v2/${restBase}/${row.id}?force=true`, { method: "DELETE" });
           if (!del.ok) throw new Error(`post ${row.id}: deleting it from WordPress: HTTP ${del.status} ${(await del.json().catch(() => null))?.message ?? ""}`.trim());
           moved++;
-          // its file goes too, now that the control plane keeps it encrypted: WordPress serves an upload to anyone with the URL
+          // its file goes too, now that the control plane keeps it encrypted
           if (row.media) {
             const dm = await wp(`/wp/v2/media/${row.media}?force=true`, { method: "DELETE" });
             if (dm.ok) filesDeleted++;

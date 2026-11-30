@@ -10,8 +10,10 @@
 // capability on these post types, the exact attack-surface expansion this
 // project's own JobApplicationForm.tsx comment already flagged as a reason
 // to avoid (see that file's resume-upload history). Every route here runs
-// entirely in trusted PHP instead — wp_insert_post()/media_handle_sideload()
-// called directly, no REST capability grant needed.
+// entirely in trusted PHP instead — wp_insert_post() and the encrypted file
+// store (public-forms-privacy.php) called directly, no REST capability grant
+// needed. Reading what these routes write is public-forms-privacy.php's
+// business too: only editors who may read a workspace's submissions can.
 //
 // Depends on pii-crypto.php (encryption) and smtp-mail.php (email delivery)
 // — both other Phase 7 mu-plugins, loaded automatically alongside this one
@@ -136,6 +138,7 @@ function webx_forms_settings_page() {
             <p><em>Example: <code>{"orst": "staff@orst.go.th", "royalsociety": "staff@royalsociety.go.th"}</code></em></p>
             <?php submit_button(); ?>
         </form>
+        <?php if (function_exists('webx_ff_settings_section')) webx_ff_settings_section(); // public-forms-privacy.php ?>
     </div>
     <?php
 }
@@ -176,21 +179,22 @@ function webx_stamp_wtenant(int $post_id, string $tenant): void {
 }
 
 // ---------------------------------------------------------------------------
-// File upload — wraps core's media_handle_sideload() against the already-
-// tenant-scoped WP media library (custom-post-types.php already registers
-// wtenant on `attachment`). Runs entirely in trusted server PHP, so this
-// carries none of the "granting Public REST upload capability" risk
-// JobApplicationForm.tsx's own history already flagged — this is why resume
-// upload can safely be added here where it couldn't be on the old Strapi
-// public-upload path.
+// File upload — runs entirely in trusted server PHP, so this carries none of
+// the "granting Public REST upload capability" risk JobApplicationForm.tsx's
+// own history already flagged — this is why resume upload can safely be added
+// here where it couldn't be on the old Strapi public-upload path.
+//
+// Until 2026-11-30 this went through media_handle_sideload(): an ordinary
+// media-library upload, listed at /wp/v2/media and served to anyone with its
+// URL. The file is now stored encrypted, outside the media library, and
+// served only to editors who may read the submission. See
+// public-forms-privacy.php (webx_ff_store_upload), which also protects the
+// files stored the old way.
 // ---------------------------------------------------------------------------
-function webx_handle_upload(array $file, string $tenant, int $max_bytes = 5 * 1024 * 1024): ?array {
+function webx_handle_upload(array $file, string $tenant, int $post_id, int $max_bytes = 5 * 1024 * 1024): ?array {
     if (!empty($file['error']) && $file['error'] !== UPLOAD_ERR_OK) return ['error' => 'อัปโหลดไฟล์ไม่สำเร็จ'];
     if (($file['size'] ?? 0) > $max_bytes) return ['error' => 'ไฟล์เกิน ' . round($max_bytes / 1024 / 1024) . 'MB'];
-    $attach_id = media_handle_sideload($file, 0);
-    if (is_wp_error($attach_id)) return ['error' => $attach_id->get_error_message()];
-    webx_stamp_wtenant($attach_id, $tenant);
-    return ['id' => $attach_id];
+    return webx_ff_store_upload($file, $tenant, $post_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +360,7 @@ add_action('rest_api_init', function () {
 
         $files = $req->get_file_params();
         if (!empty($files['attachment'])) {
-            $result = webx_handle_upload($files['attachment'], $tenant);
+            $result = webx_handle_upload($files['attachment'], $tenant, $post_id);
             if (isset($result['error'])) return new WP_Error('bad_request', $result['error'], ['status' => 400]);
             if (isset($result['id'])) update_field('attachment', $result['id'], $post_id);
         }
@@ -430,7 +434,7 @@ add_action('rest_api_init', function () {
 
             $files = $req->get_file_params();
             if (!empty($files['resume'])) {
-                $result = webx_handle_upload($files['resume'], $tenant);
+                $result = webx_handle_upload($files['resume'], $tenant, $post_id);
                 if (isset($result['error'])) return new WP_Error('bad_request', $result['error'], ['status' => 400]);
                 if (isset($result['id'])) update_field('resume', $result['id'], $post_id);
             }

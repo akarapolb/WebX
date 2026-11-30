@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // D6: tools/migrate-wp-forms.mjs against the real webx-control binary and a fake WordPress (a small HTTP server that answers the
-// REST calls the tool makes: users/me, the wtenant terms, the three form types a page at a time, a media item, a delete of a post
-// and of a media item, and the uploads), with the personal data encrypted as wordpress/mu-plugins/pii-crypto.php encrypts it.
+// REST calls the tool makes: users/me, the wtenant terms, the three form types a page at a time, a form's file at WordPress's own
+// route, a media item, a delete of a post and of a media item, and the uploads), with the personal data encrypted as
+// wordpress/mu-plugins/pii-crypto.php encrypts it.
 //
 //   node tools/migrate-wp-forms-test.mjs [--port 1413]
 //
@@ -76,7 +77,10 @@ const wpPosts = {
 };
 const media = { 501: "/wp-content/uploads/2025/01/หลักฐาน.pdf", 502: "/wp-content/uploads/2025/04/cv.pdf" };
 const uploads = { "/wp-content/uploads/2025/01/หลักฐาน.pdf": PDF, "/wp-content/uploads/2025/04/cv.pdf": CV };
-const deleted = [], deletedMedia = [], downloadAuth = [];
+// what a WordPress with wordpress/mu-plugins/public-forms-privacy.php serves at its own route, decrypted (501 here); 502 and the
+// broken ones below stand for files on a WordPress without that route, which the tool takes from the media library's address
+const formFiles = { 501: { name: "หลักฐาน.pdf", bytes: PDF } };
+const deleted = [], deletedMedia = [], downloadAuth = [], routeIds = [];
 const WP_USER = "migrator", WP_APP_PASSWORD = "abcd efgh ijkl mnop qrst uvwx";
 const BASIC = `Basic ${Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString("base64")}`;
 
@@ -117,6 +121,16 @@ const fake = createServer((req, res) => {
     const [gone] = wpPosts[m[1]].splice(i, 1);
     deleted.push(gone.id);
     return json({ deleted: true, previous: gone });
+  }
+  const ff = /^\/webx\/v1\/form-files\/(\d+)$/.exec(route);
+  if (ff && req.method === "GET") {
+    routeIds.push(Number(ff[1]));
+    // 598: a WordPress that has the route but not the file
+    if (ff[1] === "598") return json({ code: "webx_not_found", message: "Not Found" }, 404);
+    const f = formFiles[ff[1]];
+    if (!f) return json({ code: "rest_no_route", message: "No route was found matching the URL and request method." }, 404);
+    res.writeHead(200, { "content-type": "application/pdf", "content-disposition": `attachment; filename="_______.pdf"; filename*=UTF-8''${encodeURIComponent(f.name)}`, "cache-control": "private, no-store" });
+    return res.end(f.bytes);
   }
   const mm = /^\/wp\/v2\/media\/(\d+)$/.exec(route);
   if (mm && req.method === "GET" && mm[1] in media) return json({ id: Number(mm[1]), mime_type: "application/pdf", source_url: `${WP_ORIGIN}${encodeURI(media[mm[1]])}` });
@@ -163,10 +177,10 @@ try {
   check("credentials WordPress does not take stop the run before anything is read", badLogin.code === 1 && /WP_USER and WP_APP_PASSWORD .*HTTP 401/.test(badLogin.err), badLogin.out + badLogin.err);
 
   const wrong = await run([], { WEBX_WP_PII_KEY: WRONG_KEY });
-  check("a WEBX_WP_PII_KEY that does not fit stops the run, naming the post, and nothing is written", wrong.code === 1 && /complaint: post 101: name does not decrypt with WEBX_WP_PII_KEY.*nothing was written/.test(wrong.err) && (await totals()) === "0,0,0" && downloadAuth.length === 0, wrong.out + wrong.err);
+  check("a WEBX_WP_PII_KEY that does not fit stops the run, naming the post, and nothing is written", wrong.code === 1 && /complaint: post 101: name does not decrypt with WEBX_WP_PII_KEY.*nothing was written/.test(wrong.err) && (await totals()) === "0,0,0" && downloadAuth.length === 0 && routeIds.length === 0, wrong.out + wrong.err);
 
   const dryRun = await run(["--dry-run"]);
-  check("a dry run reads, decrypts and reports, and writes nothing", dryRun.code === 0 && /complaint: read 2, nothing written; 1 post\(s\) had no tenant and were left \(use --default-tenant\): 103\n/.test(dryRun.out) && /application: read 2, nothing written\n/.test(dryRun.out) && /contact-message: read 2, nothing written\n/.test(dryRun.out) && (await totals()) === "0,0,0" && downloadAuth.length === 0, dryRun.out + dryRun.err);
+  check("a dry run reads, decrypts and reports, and writes nothing", dryRun.code === 0 && /complaint: read 2, nothing written; 1 post\(s\) had no tenant and were left \(use --default-tenant\): 103\n/.test(dryRun.out) && /application: read 2, nothing written\n/.test(dryRun.out) && /contact-message: read 2, nothing written\n/.test(dryRun.out) && (await totals()) === "0,0,0" && downloadAuth.length === 0 && routeIds.length === 0, dryRun.out + dryRun.err);
 
   const first = await run();
   check("a run moves each workspace's posts, carries the files, and reports the post with no tenant", first.code === 0 && /complaint: read 2: 2 added, 0 already there, 1 file\(s\) carried; 1 post\(s\) had no tenant and were left \(use --default-tenant\): 103\n/.test(first.out) && /application: read 2: 2 added, 0 already there, 1 file\(s\) carried\n/.test(first.out) && /contact-message: read 2: 2 added, 0 already there\n/.test(first.out), first.out + first.err);
@@ -176,7 +190,7 @@ try {
   check("WordPress's own bookkeeping is not carried", c1 && ["title", "status", "wtenant", "acf", "slug", "_links", "date_gmt", "modified"].every((k) => c1[k] === undefined), JSON.stringify(c1));
   const f1 = c1?.attachment?.documentId ? await download(c1.attachment.documentId) : null;
   check("its attachment is stored by the control plane, whole, for the same workspace and form, and downloads", f1?.status === 200 && f1.bytes.equals(PDF) && f1.tenant === "orst" && f1.collection === "complaint" && c1.attachment.name === "หลักฐาน.pdf", JSON.stringify(c1?.attachment));
-  check("the files were downloaded without WordPress's credentials", downloadAuth.length === 2 && downloadAuth.every((a) => a === ""), JSON.stringify(downloadAuth));
+  check("a file WordPress serves at its own route is taken from there (501); without the route, from the media library's address, without WordPress's credentials (502)", routeIds.join() === "501,502" && downloadAuth.length === 1 && downloadAuth[0] === "", JSON.stringify({ routeIds, downloadAuth }));
   const c2 = await read("complaint", "wp-complaint-102");
   check("a row from before the encryption goes as it is, and a stage given as text is a number", c2 && c2.tenantKey === "royalsociety" && c2.name === "นก" && c2.email === "nok@example.com" && c2.stage === 1 && c2.date === "1 ก.พ. 2568" && c2.steps === undefined && c2.attachment === undefined, JSON.stringify(c2));
   check("a plain value that only looks encrypted (02.123.4567) moves as it is, with a warning, and does not stop the run", c2?.phone === "02.123.4567" && /warning: complaint: post 102: phone only looks encrypted/.test(first.err), JSON.stringify(c2) + first.err);
@@ -196,7 +210,7 @@ try {
   check("each workspace's reference prefix is reported, with the admin call that keeps it", /reference prefixes in WordPress: orst: ORST; royalsociety: RS\n/.test(first.out) && first.out.includes('  PUT /admin/tenants/orst/forms {"refPrefix": "ORST"}\n') && first.out.includes('  PUT /admin/tenants/royalsociety/forms {"refPrefix": "RS"}\n') && /-APP-.*-JOB-/.test(first.out), first.out);
 
   const again = await run();
-  check("run again it adds nothing and carries no file twice", again.code === 0 && /complaint: read 2: 0 added, 2 already there, 0 file\(s\) carried/.test(again.out) && /application: read 2: 0 added, 2 already there, 0 file\(s\) carried/.test(again.out) && /contact-message: read 2: 0 added, 2 already there/.test(again.out) && (await totals()) === "2,2,2" && downloadAuth.length === 2, again.out + again.err);
+  check("run again it adds nothing and carries no file twice", again.code === 0 && /complaint: read 2: 0 added, 2 already there, 0 file\(s\) carried/.test(again.out) && /application: read 2: 0 added, 2 already there, 0 file\(s\) carried/.test(again.out) && /contact-message: read 2: 0 added, 2 already there/.test(again.out) && (await totals()) === "2,2,2" && downloadAuth.length === 1 && routeIds.length === 2, again.out + again.err);
 
   const filed = await run(["--default-tenant", "orst"]);
   const c3 = await read("complaint", "wp-complaint-103");
@@ -211,7 +225,7 @@ try {
 
   const moved = await run(["--move"]);
   check("--move deletes from WordPress what is safely in the control plane", moved.code === 0 && /complaint: read 2: 0 added, 2 already there, 0 file\(s\) carried, 2 deleted from WordPress with 1 file\(s\); 1 post\(s\) had no tenant and were left \(use --default-tenant\): 103\n/.test(moved.out) && [...deleted].sort().join() === "101,102,201,202,301,302" && (await totals()) === "3,2,2", moved.out + moved.err + JSON.stringify(deleted));
-  check("and each moved post's file with it, from WordPress's media library (an upload is served to anyone with its URL)", [...deletedMedia].sort().join() === "501,502", JSON.stringify(deletedMedia));
+  check("and each moved post's file with it",[...deletedMedia].sort().join() === "501,502", JSON.stringify(deletedMedia));
   check("the post with no tenant is still in WordPress, untouched", wpPosts.complaint.map((p) => p.id).join() === "103");
 
   // a file that cannot be downloaded fails its form and the run; its post is neither imported nor deleted
@@ -219,6 +233,13 @@ try {
   media[599] = "/wp-content/uploads/2025/07/gone.pdf";
   const broken = await run(["--move"]);
   check("a file that cannot be downloaded fails the run, and its post is neither imported nor deleted", broken.code === 1 && /complaint: post 104: downloading gone\.pdf: HTTP 404/.test(broken.err) && (await read("complaint", "wp-complaint-104")) === null && wpPosts.complaint.some((p) => p.id === 104), broken.out + broken.err);
+  // a WordPress with the route that has no such file: the tool does not go looking for a public address instead
+  wpPosts.complaint.find((p) => p.id === 104).acf.attachment = 598;
+  media[598] = "/wp-content/uploads/2025/07/public.pdf";
+  uploads["/wp-content/uploads/2025/07/public.pdf"] = PDF;
+  const downloadsBefore = downloadAuth.length;
+  const notThere = await run(["--move"]);
+  check("a file the route does not have fails the run the same way, and is not taken from a public address instead", notThere.code === 1 && /complaint: post 104: its file, media 598: HTTP 404 Not Found/.test(notThere.err) && downloadAuth.length === downloadsBefore && (await read("complaint", "wp-complaint-104")) === null && wpPosts.complaint.some((p) => p.id === 104), notThere.out + notThere.err);
 
   // the calls the tool printed are ones webx-control takes, and they keep each prefix for new submissions
   const calls = [...first.out.matchAll(/^ {2}PUT (\/admin\/tenants\/[a-z0-9-]+\/forms) (\{.*\})$/gm)];
