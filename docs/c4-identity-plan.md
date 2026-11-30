@@ -1,12 +1,14 @@
-# C4 identity: plan for review
+# C4 identity: plan (reviewed 2026-11-30)
 
 Status: written 2026-11-25. Step 0 (fixes that change who can sign in nowhere) was built on 2026-11-25, and steps 1 and 2 (token v2, keys,
 credentials, sessions, in `webx-control` only, switched off, nothing calling them) on 2026-11-26, then steps 3 to 5 (workspace sign-in settings
 with `mode`, the role catalogue and the copy from Strapi; MFA in webx-control; Studio's engine calls behind one module), none of which changes who
-can sign in: every workspace is `legacy`. Steps 6 and up are not started and wait for the review. A Studio session
-switch is security-critical (`docs/target-architecture.md`, Risks), so no step that changes who can sign in to Studio starts before this plan is
-reviewed. D10 (users, roles and OIDC sign-in in webx-control, no passwords) and D11 (a short-lived signed token that Studio
-and every engine verify with a public key) are taken as given; D16 to D23 at the end are what is left open.
+can sign in: every workspace is `legacy`. Steps 6 and up are not started. A Studio session switch is security-critical
+(`docs/target-architecture.md`, Risks), so no step that changes who can sign in to Studio started before this plan was reviewed. The user
+answered the review on 2026-11-30: D16 to D23 (section 6) each take their recommendation, which is what steps 1 to 5 already follow, and the
+14 rules added while building those steps are confirmed (end of section 6). Step 6 starts when the user says so. D10 (users, roles and OIDC
+sign-in in webx-control, no passwords) and D11 (a short-lived signed token that Studio and every engine verify with a public key) are taken
+as given.
 
 **In short.** Today a person's identity is whatever the content engine says: Studio keeps Strapi's admin token (or a
 WordPress application password) in a cookie and asks the engine who it is on every call. C4 replaces that, workspace by
@@ -225,7 +227,8 @@ setup of the target. Sizes are my rough estimates in working days, not measured.
 | 10 | Per-tenant service credentials, retire the shared super admin | all | per workspace | 2.5 |
 | 11 | Retire the legacy path, review, CI | all | explicit operator command | 3 |
 
-About 33 working days, against 10 to 15 in the C4 row of `docs/target-architecture.md`; that row should be revised after review.
+About 33 working days, against the 10 to 15 the C4 row of `docs/target-architecture.md` gave before this plan; that row was revised to
+this after the review (2026-11-30). Steps 6 to 11 are about 19 of them.
 
 **Step 0 - fix what is wrong today** (separate small pull requests, each with a unit test; rollback is a revert).
 - CSRF: refuse non-GET `/api/*` requests that are not same-origin (`Origin`, `Sec-Fetch-Site`) in `middleware.ts`, except the
@@ -555,7 +558,9 @@ a test and a deliberate breakage of it that the tests catch:
 
 **Cutover gates.** A Strapi workspace may go to `both` after step 7 and to `control` after step 8; a WordPress workspace
 after step 9. First a test workspace on `both` with the mock IdP and a real Keycloak (manual), then DGA on `both`, then
-`control`. No workspace switches before the review of this plan and of steps 1, 2 and 6 has happened.
+`control`. No workspace switches before the review of this plan and of steps 1, 2 and 6 has happened (the plan's review was answered on
+2026-11-30, steps 1 and 2 were reviewed with 3 to 5 on 2026-11-26; step 6 is reviewed once it is built). Before a workspace switches, the
+privacy notice for its staff says that sign-in rows in the audit log record the address a person signs in from (rule R11, section 6).
 
 ## 4. Threat model and checklist for the security review
 
@@ -595,9 +600,12 @@ What the reviewer can run in about half a day:
   `gov:1403-1486`): outside WebX governance, documented as such. Visitors' routes (C5); the Stripe webhook's own check.
 - The Rust engine verifying acting tokens: after R3 is wired into governance (not yet, `gov:100-102`).
 
-## 6. Open decisions for the user
+## 6. Decisions D16 to D23, taken 2026-11-30
 
-**D16 - Token and session lifetimes.** How long does a person stay signed in, and what keeps them signed in?
+The user answered these on 2026-11-30, from the questions of the review page: every decision takes its recommendation, so steps 1 to 5
+stand as built and steps 6 to 11 follow the recommendations below. Each paragraph keeps the alternatives that were weighed.
+
+**D16 - Token and session lifetimes.** *Decided 2026-11-30: the recommendation.* How long does a person stay signed in, and what keeps them signed in?
 Recommendation: 15 min access token (already `--token-ttl 900`), opaque rotating refresh token in control with 8 h idle and
 24 h absolute (what Strapi allows today, `strapi-cms/config/admin.ts:10-11`), 20 s reuse grace, 60 s engine tokens, 30 s
 revocation cache in Studio. Alternatives: (a) one long token, no refresh: simplest, but revocation takes as long as the token
@@ -605,7 +613,7 @@ lives; (b) an opaque session id checked on every request: instant revocation, bu
 single SQLite mutex (`ctl:57`) becomes the bottleneck. Consequence: about 90 s between disabling a user and their last
 accepted engine call; refresh must leave the 10-per-10-minutes login bucket.
 
-**D17 - Who completes the OIDC exchange.** Recommendation: Studio, as built (`lib/oidc.ts`, `ctl:854`), with control
+**D17 - Who completes the OIDC exchange.** *Decided 2026-11-30: the recommendation.* Recommendation: Studio, as built (`lib/oidc.ts`, `ctl:854`), with control
 validating what Studio asserts (the workspace's issuer, verified e-mail, the (issuer, sub) link) and a separate broker
 credential. Alternative: control does the exchange, so a compromised Studio cannot mint a session for an identity the IdP
 did not vouch for and the client secret never leaves control; that needs RSA and ECDSA ID-token verification and an OIDC
@@ -613,14 +621,14 @@ client in Rust (`webx-control/Cargo.toml` declares Ed25519, SHA-2 and AES-GCM, n
 exchanging, the broker credential is a "mint anyone" key to rotate and keep off the network; the session API is the same
 either way, so this can be swapped later.
 
-**D18 - What proves the acting editor to an engine.** Recommendation: a signed 60 s `aud=engine` token from control,
+**D18 - What proves the acting editor to an engine.** *Decided 2026-11-30: the recommendation.* Recommendation: a signed 60 s `aud=engine` token from control,
 verified by every engine (as D11 says), plus a per-tenant service credential that is powerless without it. Alternatives:
 (a) plain `X-WebX-Acting-*` headers (today's Strapi mechanism): no new engine code, but anyone holding the credential can
 claim anyone; (b) a gateway in front of the engines that holds the credentials: nothing to verify in WordPress or Rust, but
 engines can no longer back-stop (`docs/target-architecture.md:64` wants that kept) and it is one more service to secure.
 Consequence: verification code in Strapi (Node), WordPress (PHP) and later Rust; engines need the JWKS and a sane clock.
 
-**D19 - WordPress application passwords.** Recommendation: editors have none. Each workspace gets one WordPress service
+**D19 - WordPress application passwords.** *Decided 2026-11-30: the recommendation.* Recommendation: editors have none. Each workspace gets one WordPress service
 user (Editor, tied to the `wtenant` term) whose application password control stores encrypted and hands to Studio per call;
 the acting token names the person; the mu-plugin applies base and custom role from the claims. Alternatives: (a) keep
 per-editor application passwords as the input to control: a never-expiring credential stays in the browser cookie, today's
@@ -628,21 +636,21 @@ weakness; (b) an OIDC plugin for wp-admin: out of scope for a headless engine. C
 user, so control's audit is the audit of record; `WP_ALLOW_HTTP_APP_PASSWORDS` must stay unset in production
 (`wordpress/mu-plugins/auth-header-fix.php:16-18`).
 
-**D20 - MFA: who enrols, what is trusted.** Recommendation: control owns TOTP enrolment (screens stay in Studio,
+**D20 - MFA: who enrols, what is trusted.** *Decided 2026-11-30: the recommendation.* Recommendation: control owns TOTP enrolment (screens stay in Studio,
 `components/Security.tsx`); a workspace may also trust the IdP's `amr` (off by default; **unverified** whether the Keycloak 26.0
 in `dc:445` emits it); "require MFA" is enforced at session creation. Alternatives: (a) leave it all to the IdP: no secrets
 in WebX, but nothing to enforce against an IdP without MFA and `mfa-enforcement` has nothing to drive; (b) TOTP in WebX only,
 ignoring IdP MFA: simplest, double prompts for IdP users. Consequence: control stores TOTP secrets, so they join the security
 review; WordPress workspaces get MFA for the first time.
 
-**D21 - Existing Strapi admins, shadow accounts, WordPress users.** Recommendation: migrate with `migrate-users.mjs`; after
+**D21 - Existing Strapi admins, shadow accounts, WordPress users.** *Decided 2026-11-30: the recommendation.* Recommendation: migrate with `migrate-users.mjs`; after
 cutover set shadow accounts and migrated editors inactive (not deleted), keep one documented break-glass Strapi super admin per
 deployment, delete `sso-credential` rows and rotate the key in step 11. Alternatives: (a) leave Strapi accounts active:
 editors can still sign in to `/admin` with passwords, outside WebX governance; (b) delete them: irreversible, and authorship
 references are lost. Consequence: every member must be able to sign in through OIDC first, so a workspace with no IdP cannot
 be switched (D10); the checklist per workspace: IdP configured, all members matched by e-mail, at least one admin.
 
-**D22 - Roles and who may manage people.** Recommendation: four fixed base roles `admin`, `editor`, `author`, `viewer` in
+**D22 - Roles and who may manage people.** *Decided 2026-11-30: the recommendation.* Recommendation: four fixed base roles `admin`, `editor`, `author`, `viewer` in
 control; custom roles stay an overlay that can only restrict (`gov:1223-1248`), stored as `memberships.custom_role`; only an
 `admin` without a custom role manages users, roles, SSO, security and agent policy. Migration maps Strapi Editor to
 `editor`, Author to `author`, a Super Admin listed on a workspace to `admin` (`tools/users-map.mjs:19`), and lists everyone who
@@ -651,9 +659,40 @@ loses today's de-facto admin powers (`gov:805, 818, 1870`) for the operator to p
 (b) free-text roles as now (`idn:53-55`): flexible, cannot be reviewed. Consequence: a visible change for DGA's `dga-editor`,
 which the e2e specs treat as admin (`e2e/tests/mfa-enforcement.spec.ts:4-7`), so the seeds change.
 
-**D23 - Cutover granularity and the rollback window.** Recommendation: per-workspace `mode` plus the global
+**D23 - Cutover granularity and the rollback window.** *Decided 2026-11-30: the recommendation.* Recommendation: per-workspace `mode` plus the global
 `WEBX_CONTROL_IDENTITY` kill switch; a test workspace, then DGA on `both` for two weeks, then `control`; step 11 only after
 all workspaces have been on `control` for 30 days. Alternatives: (a) one global switch: simpler, but one bad IdP setting locks
 everyone out; (b) never remove the legacy path: keeps the shadow-password and engine-login surface D10 set out to drop.
 Consequence: `both` keeps two membership sources in step through dual writes for the whole window, one more moving part and
 the reason rollback stays cheap until step 11.
+
+**Rules added while building steps 2 to 5, confirmed 2026-11-30.** These go beyond the plan above; they were found while building or in the
+code review, each has a test, and the user confirmed all fourteen. Steps 6 to 11 keep them.
+- R1. A workspace's provider is believed only about its own workspace: a session moves only to a workspace with the same provider; otherwise
+  the person signs in there (`sessions.rs` `decide`, `switch`).
+- R2. No workspace's provider can vouch for a super admin: a super admin signs in only through an identity an operator linked, never by e-mail
+  or on the spot (`decide`).
+- R3. A wrong refresh secret ends nothing, so whoever saw a session id cannot sign its owner out; only a replaced token shown after the grace
+  ends the session (`refresh`).
+- R4. webx-control enforces each workspace's `mode`: a `legacy` workspace has no sessions and no job tokens, a super admin's included, and
+  setting `legacy` again ends them (`open_for_sessions`).
+- R5. The broker may read a workspace's client secret, and only once the workspace is past `legacy` (`GET /internal/tenants/<key>/identity`).
+- R6. A workspace's provider makes only new people on the spot and never adopts an account that exists (a membership comes first); the copy
+  from Strapi turns making people on the spot off, although today's SSO adds anyone the provider vouches for as Editor; an on-the-spot role
+  can never manage people (`decide`, `tools/migrate-users.mjs`).
+- R7. A session opened inside the MFA grace period ends when the deadline passes; a session moved to another workspace takes on that
+  workspace's requirement; an overdue owner's background jobs wait (`scope_for`, `check_live`).
+- R8. A provider's own MFA counts only for its own workspace, and only when it says `mfa` in `amr` (`idp_checked_mfa`).
+- R9. An operator can take a person's second factor away (a lost phone, no recovery code left); their sessions end
+  (`DELETE /admin/users/<email>/mfa`).
+- R10. The content audit takes its workspace from the session; naming another is a 403 (an unscoped super admin may name any)
+  (`app/api/ai/audit`).
+- R11. Sign-in rows in the audit table carry the person's address (`ip=`), so the privacy notice for staff needs a line before a workspace
+  switches (section 3, cutover gates).
+- R12. A token is good only while what it says is true: control refuses one whose workspace, role, custom role, super-admin flag or
+  memberships changed, and a session's token from before a move or a change of its scope or second factor; the next refresh gives the right
+  one (`identity.rs` `verify`, `sessions.rs` `verify_access`).
+- R13. Switching the second factor off, or replacing it, ends the person's other sessions; a factor taken away or switched off stays so, and
+  copying Studio's MFA again never brings it back (`sessions.rs`, `mfa.rs`).
+- R14. The copy from Strapi speaks for Strapi's workspaces only: memberships and custom roles of workspaces only control knows are left
+  alone, and it refuses while any workspace has switched (`tools/migrate-users.mjs`, `GET /admin/identities`).
