@@ -1,7 +1,19 @@
 // The scheduler's service credentials: a Strapi admin token and a WordPress application password, for the calls Studio makes
 // with no person's own engine credential (bookkeeping, the release scheduler, background jobs and, from C4 step 6, a person
 // signed in through webx-control, whose calls carry this credential plus who they are acting for). Moved here from
-// lib/cms/governance.ts unchanged, so lib/engineAuth.ts can use them without importing governance.
+// lib/cms/governance.ts, so lib/engineAuth.ts can use them without importing governance.
+//
+// Held once per process (on globalThis), not once per module: Next bundles route handlers and pages apart, and its dev server
+// loads a module again as it compiles new routes, so a module-level cache signed the scheduler in to Strapi once per copy. Strapi
+// allows 20 admin sign-ins per 10 minutes per e-mail and address (strapi-cms/config/admin.ts), and the copies used that up: found
+// in CI (C4 step 6), where bookkeeping then failed ("No such workspace", a 503 at sign-in).
+type SchedulerState = {
+  strapi: { at: number; token: string | null; refresh: string | null };
+  refreshing: Promise<string | null> | null;
+  wp: string | null;
+};
+const holder = globalThis as typeof globalThis & { __webxScheduler?: SchedulerState };
+const state: SchedulerState = (holder.__webxScheduler ??= { strapi: { at: 0, token: null, refresh: null }, refreshing: null, wp: null });
 import "server-only";
 import { STRAPI_SCHEDULER_EMAIL, STRAPI_SCHEDULER_PASSWORD, WORDPRESS_SCHEDULER_USERNAME, WORDPRESS_SCHEDULER_APP_PASSWORD } from "./config";
 import { strapiLogin, strapiRefresh } from "./strapi";
@@ -21,29 +33,27 @@ import { wordpressLogin } from "./wordpress";
 // own ~30min lifetime (SESSION_TTL) rather than a short interval: logging in
 // this often is what tripped Strapi's own admin-login rate limiter during
 // Phase 6 verification.
-let schedulerStrapiTok: { at: number; token: string | null; refresh: string | null } = { at: 0, token: null, refresh: null };
 // Single-flight guard: without this, two calls landing during the same
 // cache-miss window (e.g. SSO's login-initiation and callback routes, a few
 // hundred ms apart) each independently decide the cache is stale and fire
 // their own /admin/login — found live during SSO verification, where the
 // second one tripped the rate limiter the first had just cleared. Every
 // concurrent caller now awaits the SAME in-flight refresh instead.
-let schedulerStrapiRefreshing: Promise<string | null> | null = null;
 export async function schedulerStrapiToken(): Promise<string | null> {
-  if (Date.now() - schedulerStrapiTok.at > 25 * 60_000 || !schedulerStrapiTok.token) {
-    if (!schedulerStrapiRefreshing) {
-      schedulerStrapiRefreshing = (async () => {
+  if (Date.now() - state.strapi.at > 25 * 60_000 || !state.strapi.token) {
+    if (!state.refreshing) {
+      state.refreshing = (async () => {
         try {
           // Prefer refreshing the existing session over a fresh /admin/login —
           // the refresh endpoint isn't behind the same brute-force rate
           // limiter, and at this call frequency (every BOOKKEEPING_UIDS
           // operation, not just a scheduler tick) a full re-login every cache
           // expiry tripped it during Phase 6 verification.
-          if (schedulerStrapiTok.refresh) {
-            const rr = await strapiRefresh(schedulerStrapiTok.refresh);
+          if (state.strapi.refresh) {
+            const rr = await strapiRefresh(state.strapi.refresh);
             if (rr) {
-              schedulerStrapiTok = { at: Date.now(), token: rr.token, refresh: rr.refresh ?? schedulerStrapiTok.refresh };
-              return schedulerStrapiTok.token;
+              state.strapi = { at: Date.now(), token: rr.token, refresh: rr.refresh ?? state.strapi.refresh };
+              return state.strapi.token;
             }
           }
           if (!STRAPI_SCHEDULER_EMAIL || !STRAPI_SCHEDULER_PASSWORD) return null;
@@ -51,18 +61,17 @@ export async function schedulerStrapiToken(): Promise<string | null> {
           // Only cache on success — a transient failure (Strapi briefly down,
           // its login rate-limiter tripped) shouldn't lock bookkeeping out for
           // the full cache window; retry on the very next call instead.
-          if (r.ok) schedulerStrapiTok = { at: Date.now(), token: r.token, refresh: r.refresh ?? null };
-          return schedulerStrapiTok.token;
+          if (r.ok) state.strapi = { at: Date.now(), token: r.token, refresh: r.refresh ?? null };
+          return state.strapi.token;
         } finally {
-          schedulerStrapiRefreshing = null;
+          state.refreshing = null;
         }
       })();
     }
-    return schedulerStrapiRefreshing;
+    return state.refreshing;
   }
-  return schedulerStrapiTok.token;
+  return state.strapi.token;
 }
-let schedulerWpTok: string | null = null;
 export async function schedulerWpToken(): Promise<string | null> {
   // Only cache on SUCCESS — same fix as schedulerStrapiToken's own comment
   // above already explains for the Strapi side. This used to cache `null`
@@ -74,9 +83,9 @@ export async function schedulerWpToken(): Promise<string | null> {
   // life, since nothing ever retried. Application Passwords genuinely don't
   // expire, so caching a real token for the process lifetime is still
   // correct — it's caching the ABSENCE of one that was the bug.
-  if (schedulerWpTok) return schedulerWpTok;
+  if (state.wp) return state.wp;
   if (!WORDPRESS_SCHEDULER_USERNAME || !WORDPRESS_SCHEDULER_APP_PASSWORD) return null;
   const r = await wordpressLogin(WORDPRESS_SCHEDULER_USERNAME, WORDPRESS_SCHEDULER_APP_PASSWORD);
-  if (r.ok) schedulerWpTok = r.token;
-  return schedulerWpTok;
+  if (r.ok) state.wp = r.token;
+  return state.wp;
 }
