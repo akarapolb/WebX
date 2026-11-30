@@ -32,6 +32,11 @@ export function withServiceToken<T>(token: string, fn: () => Promise<T>): Promis
   return tokenOverride.run(token, fn);
 }
 
+/** The credential withServiceToken put in place for this call tree, if any (lib/engineAuth.ts: it wins over any person's session). */
+export function serviceTokenOverride(): string | undefined {
+  return tokenOverride.getStore();
+}
+
 export async function sessionToken(): Promise<string | null> {
   const override = tokenOverride.getStore();
   if (override) return override;

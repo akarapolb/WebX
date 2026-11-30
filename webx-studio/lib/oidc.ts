@@ -109,20 +109,24 @@ async function discover(cfg: OidcTenantConfig) {
  * never trust anything the client sends back except by comparing against
  * these. */
 export async function buildAuthorizationRequest(
-  cfg: OidcTenantConfig, redirectUri: string
-): Promise<{ url: string; codeVerifier: string; state: string }> {
+  cfg: OidcTenantConfig, redirectUri: string, opts: { nonce?: boolean; loginHint?: string } = {}
+): Promise<{ url: string; codeVerifier: string; state: string; nonce?: string }> {
   const config = await discover(cfg);
   const codeVerifier = client.randomPKCECodeVerifier();
   const codeChallenge = await client.calculatePKCECodeChallenge(codeVerifier);
   const state = client.randomState();
+  // Sign-in through webx-control (C4 step 6) also binds the ID token to this request with a nonce, checked in exchangeCode.
+  const nonce = opts.nonce ? client.randomNonce() : undefined;
   const url = client.buildAuthorizationUrl(config, {
     redirect_uri: redirectUri,
     scope: "openid email profile",
     code_challenge: codeChallenge,
     code_challenge_method: "S256",
     state,
+    ...(nonce ? { nonce } : {}),
+    ...(opts.loginHint ? { login_hint: opts.loginHint } : {}),
   });
-  return { url: url.href, codeVerifier, state };
+  return { url: url.href, codeVerifier, state, ...(nonce ? { nonce } : {}) };
 }
 
 /** Exchanges the authorization code for tokens and verifies the ID token
@@ -130,14 +134,24 @@ export async function buildAuthorizationRequest(
  * inside authorizationCodeGrant()/claims(), never hand-rolled here. Throws
  * on any failure (bad code, state mismatch, bad signature, expired). */
 export async function exchangeCode(
-  cfg: OidcTenantConfig, callbackUrl: URL, codeVerifier: string, expectedState: string
-): Promise<{ email: string; emailVerified: boolean; sub: string }> {
+  cfg: OidcTenantConfig, callbackUrl: URL, codeVerifier: string, expectedState: string, expectedNonce?: string
+): Promise<{ email: string; emailVerified: boolean; sub: string; issuer: string; amr: string[] }> {
   const config = await discover(cfg);
   const tokens = await client.authorizationCodeGrant(config, callbackUrl, {
     pkceCodeVerifier: codeVerifier,
     expectedState,
+    // openid-client checks the ID token's nonce against this when it is given, and refuses a token without one
+    ...(expectedNonce ? { expectedNonce } : {}),
   });
   const claims = tokens.claims();
   if (!claims?.email) throw new Error("IdP did not return an email claim");
-  return { email: String(claims.email).toLowerCase(), emailVerified: Boolean(claims.email_verified), sub: String(claims.sub) };
+  if (!claims.sub) throw new Error("IdP did not return a subject");
+  return {
+    email: String(claims.email).toLowerCase(),
+    // only a real boolean true counts (a provider sending the text "true" has not said it in the standard way)
+    emailVerified: claims.email_verified === true,
+    sub: String(claims.sub),
+    issuer: String(claims.iss),
+    amr: Array.isArray(claims.amr) ? claims.amr.filter((a): a is string => typeof a === "string") : [],
+  };
 }

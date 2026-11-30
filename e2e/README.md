@@ -208,3 +208,29 @@ STRAPI_SCHEDULER_PASSWORD=... DGA_EDITOR_PASSWORD=... PEA_EDITOR_PASSWORD=... \
 Studio rate-limits sign-ins (429 after several in a short time), so restart it
 between repeated local runs. Creates are avoided because a workspace at its plan
 item limit refuses them (403), which has nothing to do with audit.
+
+## Suite 9 — signing in through the control plane
+
+`identity-control-plane.spec.ts` (C4 step 6, `docs/c4-identity-plan.md`). It starts a mock
+sign-in provider (`support/mock-oidc.mjs`: OpenID Connect discovery, authorize, token and keys;
+it signs in whoever the test names next and asks nothing, so it is for tests only), sets the
+`dga` and `pea` workspaces to sign in through `webx-control` (mode `both`, so passwords still work)
+and back to `legacy` at the end, and checks in a real browser: "Sign in with your organisation"
+on the sign-in page, the cookies (no engine token in the browser; the refresh token only for
+`/api/auth`, `SameSite=Strict`), content read from Strapi as the person through the service
+credential (another workspace's row out of reach), two tabs refreshing at once, an access token
+that has run out refreshed on the way to a page, moving the session to `pea` (where Strapi refuses
+an editor not on its roster), and logging out ending the session in `webx-control` so a copied
+cookie opens nothing.
+
+Runs in CI in the `e2e-audit-control-plane` job, last. By hand: start webx-control with
+`WEBX_CONTROL_AUTH_TOKEN` and `WEBX_CONTROL_SECRET_KEY` as well as the tokens above, start
+webx-studio with `WEBX_CONTROL_IDENTITY=both` and the same `WEBX_CONTROL_AUTH_TOKEN`, then:
+
+```sh
+AUDIT_CONTROL_URL=http://localhost:1400 AUDIT_CONTROL_ADMIN_TOKEN=<the admin token> \
+IDENTITY_BROKER_TOKEN=<the broker credential> DGA_EDITOR_PASSWORD=... PEA_EDITOR_PASSWORD=... \
+  npx playwright test tests/identity-control-plane.spec.ts
+```
+
+The provider listens on port 9400 (`MOCK_OIDC_PORT`).

@@ -10,7 +10,9 @@
 // short-lived signed acting token; it goes in engineAuth() below, beside the legacy one. Whatever it looks like, a
 // credential put in place with withServiceToken must keep winning over the person's own session, as it does now.
 import "server-only";
-import { actingSession, sessionToken } from "./strapi";
+import { actingSession, serviceTokenOverride, sessionToken } from "./strapi";
+import { controlSession } from "./identity";
+import { schedulerStrapiToken } from "./serviceCredentials";
 
 /** The engines these credentials are for. */
 export type EngineKind = "strapi" | "wordpress";
@@ -33,8 +35,24 @@ export type EngineAuth = {
   acting?: EngineActing;
 };
 
-/** The credential for engine calls made here, or null when there is none (the caller then refuses as unauthenticated). */
-export async function engineAuth(): Promise<EngineAuth | null> {
+/** The credential for engine calls made here, or null when there is none (the caller then refuses as unauthenticated).
+ * `engine` is the engine the call goes to (Strapi unless said).
+ *
+ * C4 step 6: for a person signed in through webx-control, Studio holds no engine credential of theirs. Their calls carry the
+ * scheduler's service credential and name them as the one acting, as a background job's do: Strapi believes that only from
+ * the scheduler account, and only for a person on the workspace's roster with an active account of their own
+ * (strapi-cms/src/index.ts, actingIdentity), then scopes and polices the call as that person. WordPress cannot do that yet
+ * (C4 step 9), so such a person gets no WordPress credential; nor does a session that may only set up a second factor. */
+export async function engineAuth(engine: EngineKind = "strapi"): Promise<EngineAuth | null> {
+  // a credential put in place with withServiceToken (bookkeeping, the release scheduler, a background job) keeps winning
+  if (serviceTokenOverride()) return legacyEngineAuth();
+  const cs = await controlSession();
+  if (cs) {
+    if (engine !== "strapi" || cs.scope !== "full") return null;
+    const credential = await schedulerStrapiToken();
+    if (!credential) return null;
+    return { credential, acting: { email: cs.email, tenantKey: cs.tenantKey } };
+  }
   return legacyEngineAuth();
 }
 

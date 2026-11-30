@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { SESSION_COOKIE } from "@/lib/config";
+import { SESSION_COOKIE, CONTROL_ACCESS_COOKIE } from "@/lib/config";
+import { peekClaims } from "@/lib/tokenPeek";
 import { clientAddress, trustedProxies } from "@/lib/clientAddress";
 import { crossSiteRefusal, csrfExempt, parseTrustedOrigins } from "@/lib/csrf";
 
@@ -42,6 +43,9 @@ function clientIp(req: NextRequest): string {
 }
 
 const AUTH_PREFIX = "/api/auth/";
+// Refreshing, switching workspace and logging out are not guesses at anyone's credentials: they count with the rest of the API,
+// not against the 10 sign-ins per 10 minutes (D16: a refresh every 13 minutes per tab would use that up on a shared address).
+const NOT_SIGN_IN = new Set(["/api/auth/refresh", "/api/auth/switch", "/api/auth/logout"]);
 
 // Pages on other origins that may post to this API (WEBX_TRUSTED_ORIGINS, comma-separated). None unless set: the API is
 // called by Studio's own pages, which are same-origin (lib/csrf.ts).
@@ -73,7 +77,7 @@ export function middleware(req: NextRequest) {
     // brute-force/credential-stuffing surface, matches Strapi's own
     // /admin/login convention (10 per 10 min). Everything else under
     // /api/* gets the broader general-abuse backstop.
-    const ok = pathname.startsWith(AUTH_PREFIX)
+    const ok = pathname.startsWith(AUTH_PREFIX) && !NOT_SIGN_IN.has(pathname)
       ? hit("auth:" + ip, AUTH_MAX, 10 * 60 * 1000)
       : hit("api:" + ip, API_MAX, 60 * 1000);
     if (!ok) {
@@ -102,13 +106,29 @@ export function middleware(req: NextRequest) {
   // redirected to the login page's HTML instead of ever reaching the
   // handler, so no subscription state would ever update after checkout.
   if (
-    pathname === "/login" || pathname === "/signup" ||
+    pathname === "/login" || pathname === "/signup" || pathname === "/auth/resume" ||
     pathname.startsWith(AUTH_PREFIX) || pathname.startsWith("/api/internal") || pathname.startsWith("/api/webhooks")
   ) {
     return NextResponse.next();
   }
 
-  const hasSession = Boolean(req.cookies.get(SESSION_COOKIE)?.value);
+  // C4 step 6: a session made by webx-control. Its access token lasts 15 minutes; once it has run out (or is about to) the page
+  // goes through /auth/resume, which refreshes it with the refresh cookie (sent to /api/auth only, never from another site) and
+  // comes back. Only the expiry is read here, unchecked: who the person is, and whether the session is still good, is decided by
+  // the page itself (lib/identity.ts).
+  const control = req.cookies.get(CONTROL_ACCESS_COOKIE)?.value;
+  if (control && !pathname.startsWith("/api/")) {
+    const exp = peekClaims(control)?.exp;
+    if (!exp || exp * 1000 - Date.now() < 30_000) {
+      const url = req.nextUrl.clone();
+      url.pathname = "/auth/resume";
+      url.search = "";
+      url.searchParams.set("next", pathname + req.nextUrl.search);
+      return NextResponse.redirect(url);
+    }
+  }
+
+  const hasSession = Boolean(req.cookies.get(SESSION_COOKIE)?.value) || Boolean(control);
   if (!hasSession) {
     const url = req.nextUrl.clone();
     url.pathname = "/login";

@@ -1027,14 +1027,30 @@ pub fn switch(conn: &Connection, keys: &Keys, cfg: &Config, sid: &str, tenant: &
     Ok(json!({"sessionId": sid, "tenantKey": tenant, "accessToken": access, "accessExpiresAt": exp}))
 }
 
-/// Is the session good, and if not, why. None when there is no such session.
+/// Is the session good, and if not, why. None when there is no such session. A good one also lists the workspaces the person may
+/// move it to (step 6: Studio's switcher), since its access token names only the one it is in: their memberships and, for a super
+/// admin, every workspace that signs in through control. Moving is still decided by `switch` (same provider, the workspace's MFA).
 pub fn status(conn: &Connection, sid: &str, now: i64) -> Result<Option<Value>, String> {
     let Some(s) = session(conn, sid)? else { return Ok(None) };
     let live = check_live(conn, &s, now);
+    let workspaces = match &live {
+        Ok(u) => {
+            let mut list: Vec<Value> = u.memberships.iter().map(|m| json!({"key": m.tenant_key, "role": m.role})).collect();
+            if u.super_admin {
+                for p in policies(conn)?.into_iter().filter(Policy::signs_in) {
+                    if !u.memberships.iter().any(|m| m.tenant_key == p.tenant_key) {
+                        list.push(json!({"key": p.tenant_key, "role": null}));
+                    }
+                }
+            }
+            list
+        }
+        Err(_) => vec![],
+    };
     Ok(Some(json!({
         "sessionId": s.id, "active": live.is_ok(), "reason": live.as_ref().err(), "tenantKey": s.tenant,
         "createdAt": s.created_at, "lastUsedAt": s.last_used_at, "idleExpiresAt": s.idle_expires_at, "absoluteExpiresAt": s.absolute_expires_at,
-        "revokedAt": s.revoked_at, "mfa": s.mfa_at.is_some(), "scope": s.scope,
+        "revokedAt": s.revoked_at, "mfa": s.mfa_at.is_some(), "scope": s.scope, "workspaces": workspaces,
     })))
 }
 

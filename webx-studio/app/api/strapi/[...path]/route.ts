@@ -24,6 +24,43 @@
 import { NextRequest, NextResponse } from "next/server";
 import { engineAuth, engineAuthHeaders } from "@/lib/engineAuth";
 import { STRAPI_URL } from "@/lib/config";
+import { controlSession, type ControlSession } from "@/lib/identity";
+
+// C4 step 6: a person signed in through webx-control has no Strapi token of their own; their calls go with the scheduler's
+// credential, naming them as the one acting (lib/engineAuth.ts). Strapi narrows to them only inside its document service, so
+// every route here that decides by the caller's own account or by the ?tenant= it is given is pinned to the session's
+// workspace: ?tenant= is replaced by it, console/context is cut down to it, and the routes that write anything else, or
+// cannot be narrowed (the upload plugin, outside the document service), are refused until Strapi checks who is acting
+// itself (C4 step 8).
+const PINNED_TO_WORKSPACE = new Set([
+  "api/analytics/summary", "api/analytics/report", "api/ai/answer", "api/search", "api/console/branding",
+  "sitemap.xml", "robots.txt", "llms.txt",
+]);
+function controlRule(path: string[], method: string, cs: ControlSession): { refuse?: string; pin?: boolean; context?: boolean } {
+  const joined = path.join("/");
+  if (cs.scope !== "full") return { refuse: "Set up your second factor first." };
+  if (joined === "upload") return { refuse: "Uploading here is not available with this sign-in yet: use the media library." };
+  if (joined === "api/console/context") return { context: true, pin: true };
+  if (joined === "api/console/branding" && method !== "GET" && cs.role !== "admin" && cs.role !== "editor") {
+    return { refuse: "Your role cannot change this workspace's branding." };
+  }
+  if (PINNED_TO_WORKSPACE.has(joined)) return { pin: true };
+  return {};
+}
+
+/** console/context as the scheduler sees it lists every workspace: only the session's own, and the person, are passed on. */
+function narrowContext(body: ArrayBuffer, cs: ControlSession): ArrayBuffer | null {
+  try {
+    const j = JSON.parse(new TextDecoder().decode(body));
+    const holder = j && typeof j === "object" && j.data && typeof j.data === "object" && Array.isArray(j.data.tenants) ? j.data : j;
+    if (!holder || !Array.isArray(holder.tenants)) return null;
+    holder.tenants = holder.tenants.filter((t: any) => t && t.key === cs.tenantKey);
+    holder.admin = { email: cs.email, firstname: cs.name || "", isSuper: false };
+    return new TextEncoder().encode(JSON.stringify(j)).buffer as ArrayBuffer;
+  } catch {
+    return null;
+  }
+}
 
 const ALLOWED_EXACT: Record<string, Set<string>> = {
   "api/analytics/summary": new Set(["GET"]),
@@ -53,7 +90,17 @@ async function handle(req: NextRequest, path: string[]) {
   if (!auth) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
   if (!isAllowed(path, req.method)) return NextResponse.json({ error: "Not allowed through this proxy" }, { status: 403 });
 
-  const target = `${STRAPI_URL}/${path.join("/")}${req.nextUrl.search}`;
+  const cs = auth.acting && !auth.acting.jobId ? await controlSession() : null;
+  const rule = cs ? controlRule(path, req.method, cs) : {};
+  if (rule.refuse) return NextResponse.json({ error: rule.refuse }, { status: 403 });
+  // the query is passed on as sent, except that a webx-control session's workspace replaces any ?tenant= it names
+  let query = req.nextUrl.search;
+  if (cs && rule.pin) {
+    const search = new URLSearchParams(req.nextUrl.search);
+    search.set("tenant", cs.tenantKey);
+    query = "?" + search.toString();
+  }
+  const target = `${STRAPI_URL}/${path.join("/")}${query}`;
   const headers: Record<string, string> = engineAuthHeaders("strapi", auth);
   const ct = req.headers.get("content-type");
   if (ct) headers["Content-Type"] = ct; // preserve multipart boundary for file uploads
@@ -68,7 +115,12 @@ async function handle(req: NextRequest, path: string[]) {
     const r = await fetch(target, init);
     // arrayBuffer (not text) so binary responses — uploaded images, files — pass
     // through intact; text() would UTF-8-decode and corrupt them. JSON is unaffected.
-    const body = await r.arrayBuffer();
+    let body = await r.arrayBuffer();
+    if (cs && rule.context && r.ok) {
+      const narrowed = narrowContext(body, cs);
+      if (!narrowed) return NextResponse.json({ error: "Unexpected answer from the engine" }, { status: 502 });
+      body = narrowed;
+    }
     // Audit logging is handled server-side by the Strapi document-service middleware
     // (src/index.ts), which captures every admin write incl. content-manager + super admin.
     return new NextResponse(body, {

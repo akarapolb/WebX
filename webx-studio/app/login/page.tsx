@@ -13,6 +13,20 @@ const SSO_ERRORS: Record<string, string> = {
   sso_disabled: "SSO isn't enabled for this workspace.",
   sso_expired: "Your sign-in attempt expired — please try again.",
   sso_failed: "SSO sign-in failed — please try again or contact an administrator.",
+  // sign-in through webx-control (C4 step 6): its reasons (webx-control/src/sessions.rs) and Studio's own
+  sso_unavailable: "The sign-in service cannot be reached — please try again shortly.",
+  unknown_workspace: "There is no workspace with that name.",
+  control_engine_not_ready: "This workspace cannot be opened with your organisation's account yet.",
+  not_a_member: "Your account is not a member of this workspace. Ask one of its administrators to add you.",
+  unknown_user: "There is no account for you in this workspace. Ask one of its administrators to add you.",
+  user_disabled: "Your account is disabled.",
+  email_not_verified: "Your organisation's sign-in has not verified your e-mail address.",
+  issuer_mismatch: "That is not this workspace's sign-in provider.",
+  subject_changed: "Your e-mail address already signs in here as someone else. Ask an administrator to fix the link.",
+  super_admin_needs_operator_link: "A platform administrator signs in only through an account an operator has linked.",
+  workspace_legacy: "This workspace does not use your organisation's sign-in.",
+  workspace_not_configured: "This workspace does not use your organisation's sign-in.",
+  mfa_required: "This workspace requires a second factor: sign in again and enter your code.",
 };
 
 function Login() {
@@ -20,12 +34,16 @@ function Login() {
   const searchParams = useSearchParams();
   const ssoTenant = searchParams.get("tenant") || "";
   const nextParam = searchParams.get("next") || "";
+  // a sign-in through webx-control waiting for the person's code (app/api/auth/sso/callback): the code step straight away
+  const controlMfa = searchParams.get("mfa") === "control";
+  const [orgOn, setOrgOn] = useState(false);
+  const [orgKey, setOrgKey] = useState(ssoTenant);
   const [engine, setEngine] = useState<"strapi" | "wordpress">("strapi");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const [mfaStep, setMfaStep] = useState(false);
+  const [mfaStep, setMfaStep] = useState(controlMfa);
   const [mfaCode, setMfaCode] = useState("");
   const [ssoAvailable, setSsoAvailable] = useState(false);
   const cfg = ENGINES.find((e) => e.id === engine)!;
@@ -34,6 +52,18 @@ function Login() {
     const errParam = searchParams.get("error");
     if (errParam) setErr(SSO_ERRORS[errParam] || errParam);
   }, [searchParams]);
+
+  // whether this Studio offers signing in with an organisation's account through webx-control (WEBX_CONTROL_IDENTITY)
+  useEffect(() => {
+    fetch("/api/auth/sso/status").then((r) => (r.ok ? r.json() : null)).then((j) => setOrgOn(Boolean(j?.organisation))).catch(() => setOrgOn(false));
+  }, []);
+  const dest = nextParam.startsWith("/") && !nextParam.startsWith("//") && !nextParam.startsWith("/\\") ? nextParam : "/dashboard";
+  function orgSignIn(e: { preventDefault(): void }) {
+    e.preventDefault();
+    const key = orgKey.trim().toLowerCase();
+    if (!key) { setErr("Enter your workspace's name."); return; }
+    window.location.assign("/api/auth/sso/login?tenant=" + encodeURIComponent(key) + (nextParam ? "&next=" + encodeURIComponent(nextParam) : ""));
+  }
 
   useEffect(() => {
     if (!ssoTenant) { setSsoAvailable(false); return; }
@@ -70,8 +100,13 @@ function Login() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: mfaCode }),
       });
-      if (r.ok) { router.replace("/dashboard"); router.refresh(); }
-      else { const j = await r.json().catch(() => ({})); setErr(j.error || "Verification failed"); setBusy(false); }
+      if (r.ok) { router.replace(controlMfa ? dest : "/dashboard"); router.refresh(); }
+      else {
+        const j = await r.json().catch(() => ({}));
+        setErr(j.error || "Verification failed"); setBusy(false);
+        // the sign-in it was for is over (expired, or refused when decided again): start again
+        if (controlMfa && r.status === 401 && j.reason) { setMfaStep(false); }
+      }
     } catch { setErr("Cannot reach the server"); setBusy(false); }
   }
 
@@ -109,6 +144,20 @@ function Login() {
           <div className="brand-mark">W</div>
           <div><h1>WebX <span className="gw">Studio</span></h1></div>
         </div>
+        {orgOn && !ssoAvailable && (
+          <div style={{ display: "grid", gap: 8, marginBottom: 14 }}>
+            <div className="fld ic">
+              <label htmlFor="orgKey">Workspace</label>
+              <Icon name="lock" />
+              <input id="orgKey" type="text" autoComplete="organization" value={orgKey}
+                onChange={(e) => setOrgKey(e.target.value)} placeholder="dga" />
+            </div>
+            <button type="button" className="btn btn--p" onClick={orgSignIn} style={{ display: "flex", justifyContent: "center" }}>
+              <Icon name="lock" /> Sign in with your organisation
+            </button>
+            <div className="sub" style={{ textAlign: "center" }}>or sign in with a password</div>
+          </div>
+        )}
         {ssoAvailable && (
           <>
             <a href={ssoLoginHref} className="btn btn--p" style={{ display: "flex", justifyContent: "center", marginBottom: 14 }}>

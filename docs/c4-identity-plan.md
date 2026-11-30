@@ -3,10 +3,11 @@
 Status: written 2026-11-25. Step 0 (fixes that change who can sign in nowhere) was built on 2026-11-25, and steps 1 and 2 (token v2, keys,
 credentials, sessions, in `webx-control` only, switched off, nothing calling them) on 2026-11-26, then steps 3 to 5 (workspace sign-in settings
 with `mode`, the role catalogue and the copy from Strapi; MFA in webx-control; Studio's engine calls behind one module), none of which changes who
-can sign in: every workspace is `legacy`. Steps 6 and up are not started. A Studio session switch is security-critical
+can sign in: every workspace is `legacy`. Step 6 (sign-in through webx-control beside the old session) was built on 2026-11-30, switched off and with every workspace `legacy`;
+steps 7 and up are not started. A Studio session switch is security-critical
 (`docs/target-architecture.md`, Risks), so no step that changes who can sign in to Studio started before this plan was reviewed. The user
 answered the review on 2026-11-30: D16 to D23 (section 6) each take their recommendation, which is what steps 1 to 5 already follow, and the
-14 rules added while building those steps are confirmed (end of section 6). Step 6 starts when the user says so. D10 (users, roles and OIDC
+14 rules added while building those steps are confirmed (end of section 6). The user gave the go-ahead for step 6 the same day. D10 (users, roles and OIDC
 sign-in in webx-control, no passwords) and D11 (a short-lived signed token that Studio and every engine verify with a public key) are taken
 as given.
 
@@ -505,6 +506,66 @@ a test and a deliberate breakage of it that the tests catch:
   Studio unit tests against a fake control (pattern `tests/audit-store.test.ts`) for bad signature, wrong `aud`, expired,
   revoked `sid`, replayed refresh; Playwright for sign-in, workspace switch, logout killing the session at once, two tabs
   refreshing together. Rollback: set the variable to `off`; control sessions are simply no longer read.
+
+**Step 6 status, 2026-11-30: built and tested; switched off (`WEBX_CONTROL_IDENTITY` is `off` unless set), and no workspace signs in
+this way: every workspace is `legacy` until an operator sets its mode, which the cutover gates below hold back until step 7 (Strapi) or
+step 9 (WordPress) and a review of this step.** What was built (`webx-studio`), and where it differs from the list:
+- `lib/identity-core.ts` (no request scope, so tests load it) and `lib/identity.ts`: the access token checked as control checks it (EdDSA,
+  the key named by `kid` from the published key set, `iss`, `aud` webx-studio, `nbf` and `exp` with 30 s leeway, every session claim;
+  a token without a session, a job's or an engine's token refused); the key set kept 5 minutes, fetched again for an unknown `kid` at most
+  once a minute, kept a day while control cannot be reached; the session asked about at most every 30 s (D16), refused when control cannot
+  be asked and the last answer is older (fail closed) or when the token no longer says what the session is: another workspace (moved in
+  another tab), scope or second factor (R12); one refresh at a time per refresh token in a process. The caches are one per process, not
+  per module: Next bundles route handlers and pages apart, and a logout has to be seen by the pages at once.
+- Cookies: `webx_cs` (access token, every page, `Lax`), `webx_cr` (refresh token, `Path=/api/auth`, `Strict`: the step-0 item left for
+  here), `webx_cp` (only the opaque id of a sign-in waiting for its code, `/api/auth`, `Strict`); httpOnly, `__Host-`/`__Secure-` in
+  production. They last until the session's own end, so a page whose access token has run out goes through `/auth/resume`, which
+  refreshes from a page of Studio's own (a `Strict` cookie is not sent on a navigation another site started) and comes back; three tries
+  in a minute go to the sign-in page. No engine token reaches the browser, and the engine comes from the registry, not a cookie.
+- Routes: `sso/login` and `sso/callback` take a workspace whose mode is `both` or `control` to its provider as control keeps it (PKCE and
+  now a nonce; `email_verified` must be a real `true`); control decides and its reason comes back to the sign-in page; settings that
+  cannot be read stop the sign-in instead of falling back to the old SSO, and the old SSO's callback refuses a workspace in `both` or
+  `control` mode whatever the browser's own unsigned note of the sign-in says. `mfa/verify-login` sends the code with the pending id; `refresh`
+  rotates; `switch` is new; `logout` ends the session the access cookie's signature proves, expired or not. With
+  `WEBX_CONTROL_IDENTITY=control` the password sign-in is refused to a member of a workspace in `control` mode (decided before the password
+  is tried; refused when control cannot be asked). Signing in one way clears the other's cookies, so one session is in force. The sign-in
+  page offers "Sign in with your organisation" when the switch is on. A WordPress workspace is refused at sign-in and at a switch (step 9).
+- Who: `currentUser()` and `resolveEffectiveTenant()` read the control session first. **Differs:** the person's id and roles in Studio are
+  the engine's account of the same e-mail, as a background job's owner's are, so what they own (threads, jobs) and role-name matching
+  (field policies) do not change with the way they signed in while a workspace is on `both`; control's roles take over in step 7. The
+  workspace is the session's and never unscoped, a super admin's included (they move the session to act elsewhere); naming another is a
+  403. A session in `enroll` scope has no roles and no engine credential.
+- Engine calls: `engineAuth()` gives a control session the scheduler's Strapi credential plus who is acting, the background jobs' pattern;
+  Strapi believes it only from the scheduler account and only for a person on the workspace's roster with an active account
+  (`actingIdentity`), which the browser spec checks by moving the session to a workspace whose roster does not list the person. A
+  `withServiceToken` credential still wins. **Found while building, beyond the list:** on the scheduler's credential Strapi's own rules for
+  the person's role no longer apply (an Author edits only their own entries and does not publish; the call is the scheduler's), only the
+  workspace, field policies and custom roles. So until Strapi checks who is acting itself (step 8), a write to engine content from such a
+  session is allowed only to an admin or editor in control (or a super admin) whose Strapi account is an Editor or Super Admin; everyone
+  else reads (`assertControlContentWrite`: create, change, delete, publish, unpublish, media, the search index). Bookkeeping and the rows
+  control holds never depended on Strapi's roles and are not affected. The `/api/strapi` proxy pins `?tenant=` to the session's workspace on the routes that take it,
+  cuts `console/context` down to that workspace and the person, and refuses the upload plugin (outside Strapi's document service) and a
+  viewer's or author's branding change, until Strapi checks who is acting itself (step 8).
+- The layout takes the person and the workspaces from the session; control's session status now lists the workspaces a session may move
+  to (memberships; for a super admin every workspace that signs in through control). The switcher moves the session and reloads; an
+  `enroll` session gets the MFA overlay. SessionKeeper refreshes two minutes before expiry; refresh, switch and logout no longer count
+  against the 10 sign-ins per 10 minutes (D16). The Audit Log screen names control's events (`sign_in`, `refresh_reuse`, ...), as step 2
+  asked. Studio refuses to start with `WEBX_CONTROL_IDENTITY` neither off, both nor control, or on without `WEBX_CONTROL_URL` and
+  `WEBX_CONTROL_AUTH_TOKEN`, or with the broker credential equal to the service token.
+- Proof: `tests/identity.test.ts` (51: each token check, the key set, the 30-second check failing closed, the broker calls, a request with
+  such a session: scope, roles, engine credential, the write rule, the proxy's rules), `tests/identity-middleware.test.ts` (6) and `tests/identity-flow.test.ts`
+  (11, on the real binary with `e2e/support/mock-oidc.mjs`: sign-in, the cookies and where they are sent, refresh, two tabs at once, a stale
+  tab inside and after the grace (theft ends the session), moving, a WordPress workspace refused, refusals, a wrong state, a hand-written note of an old-SSO sign-in,
+  logout ending the session in control, a second factor at sign-in); 24 deliberate breakages of these rules were each caught (two more, in the check of
+  where a sign-in returns to, are covered twice over). In CI, `e2e/tests/identity-control-plane.spec.ts` does it in a browser against
+  Strapi too: the acting backstop, two tabs, an expired token refreshed on the way, a copied cookie refused after logout.
+- **Not done:** the Users, SSO and Security screens and MFA enrolment on control (step 7; until then an `enroll` session sees the overlay and
+  nothing else works); engines checking acting tokens (steps 8, 9); per-workspace credentials (10). **Differs from the list:** no Strapi
+  account is made for a person control made on the spot (the list's JIT item): Strapi's backstop refuses such a person's calls until step 7
+  writes people to both places, and making people on the spot is off after the copy (R6). After a 401 an API call is not retried with a
+  refresh: a page load refreshes (the middleware), and SessionKeeper refreshes before expiry. The `__Host-` access cookie needs
+  production on HTTPS, as the other cookies' `Secure` already did. A provider on a private address is refused in production, as for the old
+  SSO; an operator's allowlist for an on-premises provider is a follow-up.
 
 **Step 7 - users, roles, SSO, sign-up, jobs on webx-control** (Studio).
 - `governed.auth.*` (`gov:2839-2959`), `assignCustomRole`, `listManageableTenants`, seat counts, `selfServeSignup`,

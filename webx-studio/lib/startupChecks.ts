@@ -19,8 +19,26 @@ export function publicDefaults(env: Env): string[] {
   return found;
 }
 
-/** Throws in production when a secret is still the public default, so the server does not come up exposed. Elsewhere it does nothing. */
+/** Sign-in through webx-control (C4 step 6) switched on but not set up: WEBX_CONTROL_IDENTITY must be off, both or control,
+ * and anything but off needs the control plane's address and the broker credential, or nobody could sign in that way while
+ * the sign-in page offers it. Checked in every mode, development included. */
+export function identityProblems(env: Env): string[] {
+  const raw = (env.WEBX_CONTROL_IDENTITY || "off").trim().toLowerCase();
+  if (raw === "off") return [];
+  if (raw !== "both" && raw !== "control") return [`WEBX_CONTROL_IDENTITY must be off, both or control, not "${env.WEBX_CONTROL_IDENTITY}".`];
+  const missing = ["WEBX_CONTROL_URL", "WEBX_CONTROL_AUTH_TOKEN"].filter((k) => !(env[k] || "").trim());
+  if (missing.length) return [`WEBX_CONTROL_IDENTITY=${raw} needs ${missing.join(" and ")} (the broker credential webx-control was started with).`];
+  if ((env.WEBX_CONTROL_AUTH_TOKEN || "").trim() === (env.WEBX_CONTROL_SERVICE_TOKEN || "").trim()) {
+    return ["WEBX_CONTROL_AUTH_TOKEN must not be the same value as WEBX_CONTROL_SERVICE_TOKEN: the broker credential signs people in, the service token is shared with Strapi and the workers."];
+  }
+  return [];
+}
+
+/** Throws when sign-in through webx-control is switched on but not set up (every mode), and in production when a secret is
+ * still the public default, so the server does not come up exposed. */
 export function assertSafeToStart(env: Env): void {
+  const identity = identityProblems(env);
+  if (identity.length) throw new Error("WebX Studio will not start: " + identity.join(" "));
   if (env.NODE_ENV !== "production") return;
   const found = publicDefaults(env);
   if (found.length) throw new Error("WebX Studio will not start in production: " + found.join(" "));

@@ -84,3 +84,17 @@ export const STRIPE_PRICE_ID_PRO = process.env.STRIPE_PRICE_ID_PRO || "";
 // publishable key client-side to tokenize card details — never the secret
 // key above, which stays server-only).
 export const STRIPE_PUBLISHABLE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || "";
+
+// C4 step 6 (docs/c4-identity-plan.md): signing in through webx-control, beside the engines' own sign-in. Off unless
+// WEBX_CONTROL_IDENTITY is "both" (both ways in, for a workspace whose own mode in webx-control says so) or "control" (also
+// refuses the old password sign-in to members of a workspace whose mode is "control"); needs WEBX_CONTROL_URL and
+// WEBX_CONTROL_AUTH_TOKEN, the broker credential that only Studio holds (lib/startupChecks.ts refuses to start without them).
+// The cookies: the access token (15 minutes, kept until the session's own end so an expired one leads to a refresh rather
+// than to the sign-in page), the refresh token (only ever sent to /api/auth, never from another site), and the opaque id of a
+// sign-in waiting for its second factor. `__Host-` and `__Secure-` in production, which also makes them HTTPS-only.
+const PRODUCTION_COOKIES = process.env.NODE_ENV === "production";
+export const CONTROL_ACCESS_COOKIE = PRODUCTION_COOKIES ? "__Host-webx_cs" : "webx_cs";
+export const CONTROL_REFRESH_COOKIE = PRODUCTION_COOKIES ? "__Secure-webx_cr" : "webx_cr";
+export const CONTROL_PENDING_COOKIE = PRODUCTION_COOKIES ? "__Secure-webx_cp" : "webx_cp";
+/** Where the refresh and pending cookies are sent: the sign-in routes only. */
+export const CONTROL_AUTH_PATH = "/api/auth";

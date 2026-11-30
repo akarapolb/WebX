@@ -6,8 +6,20 @@ import { cms, CmsError } from "@/lib/cms";
 
 type Log = { id: number; action?: string; contentType?: string; entryId?: string; adminEmail?: string; tenantKey?: string; at?: string; actor?: string; targetRef?: string; createdAt?: string };
 const AL_UID = "api::audit-log.audit-log";
-const shortType = (c?: string) => (c || "").replace(/^api::/, "").replace(/\.[^.]+$/, "");
+const shortType = (c?: string) => (c || "").replace(/^(api|webx)::/, "").replace(/\.[^.]+$/, "");
+// webx-control's own rows (C4: sign-in, sessions, people, second factors): what ends or refuses access is a warning, a sign-in
+// or a second factor turned on is good, an account made or linked is new
+const CONTROL_WARN = new Set(["sign_in_refused", "refresh_reuse", "revoke", "engine_token_refused", "user_removed", "workspace_removed", "mfa_disabled", "mfa_reset", "mfa_failed", "mfa_locked", "workspace_identity_removed"]);
+const CONTROL_OK = new Set(["sign_in", "mfa_enabled"]);
+const CONTROL_NEW = new Set(["user_provisioned", "identity_linked", "user_created"]);
+const CONTROL_ACTIONS = [
+  "sign_in", "sign_in_refused", "sign_in_mfa_pending", "identity_linked", "user_provisioned", "refresh_reuse", "logout", "revoke", "session_switch",
+  "engine_token_job", "engine_token_refused", "user_created", "user_saved", "user_removed", "identities_saved", "workspace_identity_saved",
+  "workspace_identity_removed", "workspace_removed", "mfa_enabled", "mfa_disabled", "mfa_enrolment_started", "mfa_imported", "mfa_reset",
+  "mfa_failed", "mfa_locked", "mfa_recovery_used",
+];
 const badgeOf = (a?: string) =>
+  a && CONTROL_WARN.has(a) ? "b-warn" : a && CONTROL_OK.has(a) ? "b-ok" : a && CONTROL_NEW.has(a) ? "b-acc" :
   a === "delete" || a === "remove_user" || a === "mfa_disable" || a === "security_mfa_require_disable" || a === "delete_api_token" || a === "custom_role_delete" || a === "custom_role_unassign" || a === "sso_deprovisioned" ? "b-warn"
   : a === "publish" || a === "mfa_enable" || a === "security_mfa_require_enable" || a === "sso_reprovisioned" ? "b-ok"
   : a === "create" || a === "create_user" || a === "signup" || a === "create_api_token" || a === "sso_jit_provision" || a === "custom_role_create" || a === "custom_role_assign" ? "b-acc"
@@ -35,7 +47,7 @@ export default function AuditLog() {
   useEffect(() => { load(); }, [load]);
 
   const fmt = (iso?: string) => { if (!iso) return ""; try { return new Date(iso).toLocaleString(lang === "th" ? "th-TH" : "en-GB", { dateStyle: "medium", timeStyle: "short" }); } catch { return iso; } };
-  const actions = ["create", "update", "publish", "unpublish", "delete", "create_user", "remove_user", "rebuild_public_site", "signup", "mfa_enable", "mfa_disable", "security_mfa_require_enable", "security_mfa_require_disable", "create_api_token", "delete_api_token", "sso_config_update", "sso_jit_provision", "sso_deprovisioned", "sso_reprovisioned", "custom_role_create", "custom_role_update", "custom_role_delete", "custom_role_assign", "custom_role_unassign"];
+  const actions = ["create", "update", "publish", "unpublish", "delete", "create_user", "remove_user", "rebuild_public_site", "signup", "mfa_enable", "mfa_disable", "security_mfa_require_enable", "security_mfa_require_disable", "create_api_token", "delete_api_token", "sso_config_update", "sso_jit_provision", "sso_deprovisioned", "sso_reprovisioned", "custom_role_create", "custom_role_update", "custom_role_delete", "custom_role_assign", "custom_role_unassign", ...CONTROL_ACTIONS];
   const shown = filter ? logs.filter((l) => l.action === filter) : logs;
 
   return (

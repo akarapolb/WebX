@@ -12,7 +12,7 @@ import { engineAuth, engineAuthHeaders } from "@/lib/engineAuth";
 import { embed, llmConfigured } from "@/lib/llm";
 import { STRAPI_URL } from "@/lib/config";
 import { vectorUpsert, vectorBackend, type VecUpsert } from "@/lib/vectorstore";
-import { requireUser, resolveMyTenant } from "@/lib/cms/governance";
+import { assertControlContentWrite, requireUser, resolveMyTenant } from "@/lib/cms/governance";
 import { CmsError } from "@/lib/cms/types";
 
 const INDEXABLE = ["api::article.article", "api::service.service", "api::faq.faq", "api::landing.landing", "api::blog.blog"];
@@ -26,6 +26,9 @@ export async function POST(req: NextRequest) {
   // (a "#" there would drop the workspace filter that follows it)
   if (contentType != null && !INDEXABLE.includes(contentType)) return NextResponse.json({ error: "Unknown content type" }, { status: 400 });
   if (!llmConfigured()) return NextResponse.json({ error: "LLM not configured" }, { status: 503 });
+  // it writes the search index into Strapi: with a session made by webx-control, only someone who may write content (C4 step 6)
+  try { await assertControlContentWrite(null, "rebuild the search index"); }
+  catch (e) { if (e instanceof CmsError) return NextResponse.json({ error: e.message }, { status: e.status }); throw e; }
   let tenant: string;
   try {
     await requireUser();

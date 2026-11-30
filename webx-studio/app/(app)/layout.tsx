@@ -2,13 +2,41 @@ import { redirect } from "next/navigation";
 import { sessionEngine, strapiMe, strapiGet } from "@/lib/strapi";
 import { engineAuth } from "@/lib/engineAuth";
 import { wordpressMe } from "@/lib/wordpress";
-import { resolveMyTenant, mfaEnforcementStatus } from "@/lib/cms/governance";
+import { resolveMyTenant, mfaEnforcementStatus, controlWorkspaces } from "@/lib/cms/governance";
+import { controlSession, hasControlCookie } from "@/lib/identity";
 import Shell from "@/components/Shell";
 import SessionKeeper from "@/components/SessionKeeper";
 import { TenantProvider } from "@/components/TenantProvider";
 import { AgentProvider } from "@/components/agent/AgentProvider";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  // C4 step 6: a person signed in through webx-control. Who they are, their workspace and whether they still have to set up a
+  // second factor come from their session, never from an engine (their engine calls carry the service credential, which would
+  // answer "who am I" with the service account). The switcher lists the workspaces webx-control lets them move to, and moving
+  // is a call to /api/auth/switch, not a choice kept in the browser.
+  const cs = await controlSession();
+  if (cs) {
+    const workspaces = await controlWorkspaces(cs).catch(() => []);
+    const tenants = workspaces.length
+      ? workspaces.map((t) => ({ key: t.key, name: t.name || t.key, plan: t.plan || "Workspace", brand: t.brand ?? {} }))
+      : [{ key: cs.tenantKey, name: cs.tenantKey, plan: "Workspace", brand: {} }];
+    const user = { email: cs.email, name: cs.name || cs.email };
+    // "enroll": the workspace requires a second factor, its grace period is over and this person has none. webx-control already
+    // refuses this session everything else; the overlay says why.
+    const mfa = cs.scope === "enroll" ? { required: true, enrolled: false, deadline: null, overdue: true } : null;
+    return (
+      <TenantProvider tenants={tenants} engine="strapi" activeKey={cs.tenantKey} switchVia="control">
+        <AgentProvider>
+          <SessionKeeper />
+          <Shell user={user} connected mfaEnforcement={mfa}>{children}</Shell>
+        </AgentProvider>
+      </TenantProvider>
+    );
+  }
+  // a webx-control cookie that is no longer good (ended, moved in another tab, expired): the middleware tries a refresh first,
+  // and this is where that did not help
+  if (await hasControlCookie()) redirect("/login");
+
   const auth = await engineAuth();
   const engine = await sessionEngine();
   const wp = engine === "wordpress";

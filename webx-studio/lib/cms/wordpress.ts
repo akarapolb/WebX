@@ -207,7 +207,7 @@ function decodeJsonFields(uid: string, entry: any): any {
 }
 
 async function authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
-  const auth = await engineAuth(); // the credential is the Basic-auth string itself, see lib/wordpress.ts
+  const auth = await engineAuth("wordpress"); // the credential is the Basic-auth string itself, see lib/wordpress.ts
   if (!auth) throw new CmsError("Unauthenticated", 401);
   return { ...engineAuthHeaders("wordpress", auth), ...(extra || {}) };
 }

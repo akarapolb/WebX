@@ -160,6 +160,8 @@ try {
   check("a second subject for a linked e-mail is refused", stranger.status === 403 && reason(stranger) === "subject_changed");
   const st = await status(sid1);
   check("the session reads back as active", st.status === 200 && st.json.data.active === true && st.json.data.tenantKey === "dga");
+  check("with the workspaces the person may move it to (Studio's switcher): their memberships, with roles",
+    Array.isArray(st.json.data.workspaces) && st.json.data.workspaces.some((w) => w.key === "dga" && w.role === "editor") && st.json.data.workspaces.every((w) => typeof w.key === "string"), JSON.stringify(st.json.data.workspaces));
 
   // ---- refresh: rotation, the grace, and the theft rule (--refresh-grace 2)
   const r1 = await refresh(s1.json.data.refreshToken);
@@ -171,7 +173,7 @@ try {
   check("after the grace the old token shown again is theft: 401 refresh_reuse", theft.status === 401 && reason(theft) === "refresh_reuse");
   check("and the whole session is over, for the thief and the person", (await refresh(r1.json.data.refreshToken)).status === 401 && (await me(r1.json.data.accessToken)).status === 401);
   const dead = await status(sid1);
-  check("its status says why", dead.json.data.active === false && /refresh_reuse/.test(dead.json.data.reason));
+  check("its status says why, and lists no workspaces", dead.json.data.active === false && /refresh_reuse/.test(dead.json.data.reason) && dead.json.data.workspaces.length === 0);
   check("refresh_reuse is in the audit table with the session id", (await audit("action:eq:refresh_reuse")).some((r) => r.entryId === sid1));
 
   // ---- a guess does not end a session

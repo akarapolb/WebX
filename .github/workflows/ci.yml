@@ -249,13 +249,16 @@ jobs:
           # release scheduler and every guarded write would run unchecked (matches STRAPI_INTERNAL_SECRET on Studio below)
           WEBX_INTERNAL_SECRET: ci-internal-secret
         run: npx strapi develop > /tmp/strapi.log 2>&1 &
-      - name: Start webx-control with its service token
+      - name: Start webx-control with its service token and the sign-in broker credential
         working-directory: webx-control
         env:
           WEBX_CONTROL_SERVICE_TOKEN: ci-audit-service-token
           WEBX_CONTROL_ADMIN_TOKEN: ci-audit-admin-token
           WEBX_PII_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
-        run: ./target/release/webx-control --db /tmp/control.db --port 1400 > /tmp/control.log 2>&1 &
+          # C4 step 6: Studio signs people in through webx-control (identity-control-plane.spec.ts); the providers' client
+          # secrets are sealed under a key of control's own, a throwaway one here
+          WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
+        run: WEBX_CONTROL_SECRET_KEY="$(openssl rand -base64 32)" ./target/release/webx-control --db /tmp/control.db --port 1400 > /tmp/control.log 2>&1 &
       - name: Wait for Strapi to finish booting and seeding
         run: |
           for i in $(seq 1 90); do
@@ -270,6 +273,13 @@ jobs:
           cache-dependency-path: webx-studio/package-lock.json
       - working-directory: webx-studio
         run: npm ci
+      # C4 step 6: Studio's sign-in through webx-control from end to end, its route handlers in one process against the real
+      # binary built above (its own instance and port) and a mock sign-in provider (e2e/support/mock-oidc.mjs)
+      - name: Signing in through webx-control, on the real binary
+        working-directory: webx-studio
+        env:
+          WEBX_CONTROL_BIN: ${{ github.workspace }}/webx-control/target/release/webx-control
+        run: node --import ./tests/setup/register.mjs --import tsx --test tests/identity-flow.test.ts
       - name: Boot webx-studio with the audit log, records and job queue in the control plane
         working-directory: webx-studio
         env:
@@ -291,6 +301,10 @@ jobs:
           WEBX_SCHEDULER_SECRET: ci-scheduler-secret
           # a publish must not start a build of the public site on this runner
           PUBLIC_SITE_AUTO_REBUILD: "off"
+          # C4 step 6: sign-in through webx-control beside the password sign-in; workspaces stay legacy until
+          # identity-control-plane.spec.ts sets dga and pea to "both" (and back)
+          WEBX_CONTROL_IDENTITY: both
+          WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
         run: npm run dev > /tmp/webx-studio.log 2>&1 &
       - name: Wait for webx-studio to be ready
         run: |
@@ -313,12 +327,15 @@ jobs:
           PEA_EDITOR_PASSWORD: ci-pea-pw-${{ github.run_id }}
           ANALYTICS_READS_CONTROL: "1"
           WEBX_SCHEDULER_SECRET: ci-scheduler-secret
+          IDENTITY_BROKER_TOKEN: ci-identity-broker-token
         run: |
           status=0
           npx playwright test tests/audit-control-plane.spec.ts tests/records-control-plane.spec.ts tests/queue-control-plane.spec.ts tests/consent-control-plane.spec.ts tests/review-release-control-plane.spec.ts || status=1
           # the job spec turns background jobs on for dga and runs Studio's worker against a mock model: alone, so that the
           # jobs the queue spec puts in the queue are not leased by that worker while the queue spec reads them
           npx playwright test tests/agent-job-control-plane.spec.ts || status=1
+          # last, and alone: it switches dga and pea to sign in through webx-control while it runs
+          npx playwright test tests/identity-control-plane.spec.ts || status=1
           exit $status
       - if: failure()
         run: |

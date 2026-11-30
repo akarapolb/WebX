@@ -50,6 +50,8 @@ import { nextOccurrence, parseRecurrence, RecurrenceError, type Recurrence } fro
 import type { AgentJobRow, JobOwner, JobPolicy, OwnerRefusal } from "@/lib/agent/jobs/types";
 import { strapiLogin, strapiRefresh, withServiceToken, sessionEngine, actingSession, withActingSession } from "../strapi";
 import { wordpressLogin } from "../wordpress";
+import { schedulerStrapiToken, schedulerWpToken } from "../serviceCredentials";
+import { controlSession, type ControlSession } from "../identity";
 import { requestPublicSiteRebuild, forceRebuildNow, getPublicSiteBuildStatus } from "../publicSiteBuild";
 import { genTempPassword } from "./genPassword";
 import { encrypt, decrypt } from "../crypto";
@@ -99,6 +101,16 @@ function adminAuthHeaders(token: string, extra?: Record<string, string>): Record
 // deliberately-always-Strapi concern (see strapiBookkeeping) — unaffected by
 // this session's own engine.
 async function activeAdapter(): Promise<CmsAdapter> {
+  // C4 step 6: a person signed in through webx-control works in the workspace their session names, on its engine. Only a
+  // Strapi workspace can act for them yet (WordPress verifies who is acting from step 9), so any other is refused here too.
+  if (!actingSession()) {
+    const cs = await controlSession();
+    if (cs) {
+      const engine = await workspaceEngine(cs.tenantKey);
+      if (engine !== "strapi") throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
+      return strapiAdapter;
+    }
+  }
   return (await sessionEngine()) === "wordpress" ? wordpressAdapter : strapiAdapter;
 }
 
@@ -438,9 +450,47 @@ export async function resolveEffectiveTenant(email?: string): Promise<Tenant | n
     if (!tenant) throw new CmsError("This job's workspace no longer exists.", 403);
     return tenant;
   }
+  // C4 step 6: a person signed in through webx-control acts in the workspace their session names, and only there; a super
+  // admin too (they move the session to act elsewhere). Never unscoped: under the service credential their engine calls carry,
+  // "no workspace" would read every workspace.
+  const cs = await controlSession();
+  if (cs) {
+    if (!email || email.toLowerCase() !== cs.email) throw new CmsError("This session acts only as the person signed in.", 403);
+    const tenant = await resolveTenantByKey(cs.tenantKey);
+    if (!tenant) throw new CmsError("This session's workspace is not in the registry.", 403);
+    return tenant;
+  }
   if (!email) return null;
   const { byEmail } = await refreshTenantCache();
   return byEmail.get(email.toLowerCase()) || null;
+}
+
+/** The engine of a workspace in the registry, or null when there is no such workspace. */
+export async function workspaceEngine(key: string): Promise<"strapi" | "wordpress" | null> {
+  const t = await resolveTenantByKey(key);
+  return t ? (t.engine === "wordpress" ? "wordpress" : "strapi") : null;
+}
+
+/** The workspace whose roster lists this e-mail (the engines' own sign-in's rule), whatever session the request has: for the
+ * password sign-in's check that the person's workspace still allows it (app/api/auth/login). */
+export async function rosterTenantKeyOf(email: string): Promise<string | null> {
+  const { byEmail } = await refreshTenantCache();
+  return byEmail.get(email.toLowerCase())?.key ?? null;
+}
+
+/** The workspaces a person signed in through webx-control may move their session to, with names and brands for the switcher:
+ * the ones webx-control lists for the session (lib/identity.ts) that the registry knows. */
+export async function controlWorkspaces(cs: ControlSession): Promise<Tenant[]> {
+  const out: Tenant[] = [];
+  for (const w of cs.workspaces.length ? cs.workspaces : [{ key: cs.tenantKey, role: cs.role }]) {
+    const t = await resolveTenantByKey(w.key);
+    if (t) out.push(t);
+  }
+  if (!out.some((t) => t.key === cs.tenantKey)) {
+    const t = await resolveTenantByKey(cs.tenantKey);
+    if (t) out.unshift(t);
+  }
+  return out;
 }
 /** Resolves a tenant by its own `key` (not by admin email) — used wherever a
  * caller names the WORKSPACE they're acting on directly (e.g. creating a
@@ -1772,7 +1822,50 @@ async function writeAudit(action: string, uid: string, entryId: any, user: Curre
 async function currentUser(): Promise<CurrentUser | null> {
   const acting = actingSession();
   if (acting) return acting.user;
+  const cs = await controlSession();
+  if (cs) return controlUser(cs);
   return (await activeAdapter()).auth.me();
+}
+
+// C4 step 6: who a person signed in through webx-control is to the rest of Studio. Their id and roles are the engine's account
+// of the same e-mail, as a background job's owner is (checkOwner below), so what they own and what their roles allow stays the
+// same whichever way they signed in while a workspace is on "both"; Strapi acts as that account too (strapi-cms/src/index.ts,
+// actingIdentity). Step 7 moves both to webx-control's own. A session that may only set up a second factor gets no roles.
+/** C4 step 6, until Strapi checks who is acting itself (step 8): a write to the engine's content from a session made by
+ * webx-control reaches Strapi on the scheduler's credential, so Strapi's own rules for the person's role do not narrow it (an
+ * Author edits only their own entries and does not publish; there, the call is the scheduler's). Strapi applies only the
+ * workspace, field policies and custom roles to it (actingIdentity). Until then such a write is allowed only to a person whom
+ * both sides let write anything: an admin or editor in webx-control (or a super admin) whose Strapi account is an Editor or a
+ * Super Admin. Everyone else reads. Bookkeeping and the rows webx-control holds never depended on Strapi's roles: not here. */
+export async function assertControlContentWrite(uid: string | null, what: string): Promise<void> {
+  if (actingSession()) return;
+  if (uid && (BOOKKEEPING_UIDS.has(uid) || heldByControl(uid))) return;
+  const cs = await controlSession();
+  if (!cs) return;
+  const user = await currentUser();
+  const controlMay = cs.scope === "full" && (cs.superAdmin || cs.role === "admin" || cs.role === "editor");
+  const strapiMay = Boolean(user?.roles.some((r) => r === "Editor" || r === "Super Admin"));
+  if (controlMay && strapiMay) return;
+  throw new CmsError(`Your role cannot ${what} with this sign-in yet.`, 403);
+}
+
+const engineAccounts = new Map<string, { at: number; account: AdminUser | null }>();
+async function controlUser(cs: ControlSession): Promise<CurrentUser> {
+  let hit = engineAccounts.get(cs.email);
+  if (!hit || Date.now() - hit.at > 30_000) {
+    let account: AdminUser | null = null;
+    try { account = await withEngineAdapter("strapi", (a) => a.auth.findUserByEmail(cs.email)); } catch { account = null; }
+    hit = { at: Date.now(), account };
+    if (engineAccounts.size > 5000) engineAccounts.clear();
+    engineAccounts.set(cs.email, hit);
+  }
+  const account = hit.account && hit.account.isActive !== false ? hit.account : null;
+  return {
+    id: account ? account.id : `control:${cs.uid}`,
+    email: cs.email,
+    roles: account && cs.scope === "full" ? account.roles : [],
+    isSuperAdmin: cs.superAdmin && cs.scope === "full",
+  };
 }
 
 export async function requireUser(): Promise<CurrentUser> {
@@ -3013,6 +3106,7 @@ export const governed = {
     // is simpler than duplicating resolveEffectiveTenant per call site.
     async upload(file: File): Promise<MediaAsset> {
       assertNotActing("upload media");
+      await assertControlContentWrite(null, "upload media");
       const user = await requireUser();
       const eff = await resolveEffectiveTenant(user.email);
       return (await activeAdapter()).media.upload(file, eff?.key);
@@ -3024,12 +3118,14 @@ export const governed = {
     },
     async update(id: string, patch: { caption?: string | null; alt?: string | null; tags?: string | null }): Promise<MediaAsset> {
       assertNotActing("change media");
+      await assertControlContentWrite(null, "change media");
       const user = await requireUser();
       const eff = await resolveEffectiveTenant(user.email);
       return (await activeAdapter()).media.update(id, patch, eff?.key);
     },
     async remove(id: string): Promise<void> {
       assertNotActing("delete media");
+      await assertControlContentWrite(null, "delete media");
       const user = await requireUser();
       const eff = await resolveEffectiveTenant(user.email);
       return (await activeAdapter()).media.remove(id, eff?.key);
@@ -3277,6 +3373,7 @@ export const governed = {
   },
   async create<T = any>(uid: string, data: Record<string, any>): Promise<T> {
     assertActingUid(uid);
+    await assertControlContentWrite(uid, "create content");
     const user = await requireUser();
     const eff = await resolveEffectiveTenant(user.email);
     await assertBookkeepingWriteAllowed(uid, null, eff, user, data);
@@ -3312,6 +3409,8 @@ export const governed = {
       await writeAudit("update", uid, id, user, eff?.key ?? null);
       return decorateFormRow(changed) as T;
     }
+    // a submission webx-control holds was never Strapi's to police; one Strapi holds, and all other content, is
+    await assertControlContentWrite(uid, "change content");
     await assertBookkeepingWriteAllowed(uid, id, eff, user, data);
     const crp = await resolveCustomRolePermissions(user, eff, uid);
     if (crp && !crp.update) throw new CmsError("Your role does not permit updating this content", 403);
@@ -3341,6 +3440,7 @@ export const governed = {
       await writeAudit("delete", uid, id, user, eff?.key ?? null);
       return;
     }
+    await assertControlContentWrite(uid, "delete content");
     await assertBookkeepingWriteAllowed(uid, id, eff, user);
     const crp = await resolveCustomRolePermissions(user, eff, uid);
     if (crp && !crp.delete) throw new CmsError("Your role does not permit deleting this content", 403);
@@ -3351,11 +3451,13 @@ export const governed = {
     await writeAudit("delete", uid, id, user, eff?.key ?? null);
   },
   async publish(uid: string, id: string, opts?: { locale?: string }): Promise<void> {
+    await assertControlContentWrite(uid, "publish");
     assertNotActing("publish content");
     const user = await requireUser();
     await doPublish(uid, id, user, opts);
   },
   async unpublish(uid: string, id: string, opts?: { locale?: string }): Promise<void> {
+    await assertControlContentWrite(uid, "unpublish");
     assertNotActing("unpublish content");
     const user = await requireUser();
     const eff = await resolveEffectiveTenant(user.email);
@@ -3447,79 +3549,8 @@ async function doPublish(uid: string, id: string, actor: CurrentUser, opts?: { l
 
 const SCHEDULER_ACTOR: CurrentUser = { id: "scheduler", email: "scheduler@webx", roles: [], isSuperAdmin: true };
 
-// The scheduler has no browser session cookie to read a token from, so it
-// logs in as a dedicated service account (strapi-cms/src/seed/seed.ts's
-// seedScheduler; a WordPress equivalent needs its own Application Password —
-// see webx-studio/.env.example) and holds the token briefly. Release
-// bookkeeping is always Strapi (see RELEASE_UID's module-header note), so a
-// Strapi token is required for the scheduler to do anything; the WordPress
-// token is only needed if a due release actually contains a WordPress item.
-// Phase 6 also routes every BOOKKEEPING_UIDS operation through this same
-// credential (see strapiBookkeeping/withContentAdapter) — a WordPress-session
-// admin hits the Users/Field Access/Audit Log/Releases pages far more often
-// than the scheduler ever ticks, so the cache TTL is close to the token's
-// own ~30min lifetime (SESSION_TTL) rather than a short interval: logging in
-// this often is what tripped Strapi's own admin-login rate limiter during
-// Phase 6 verification.
-let schedulerStrapiTok: { at: number; token: string | null; refresh: string | null } = { at: 0, token: null, refresh: null };
-// Single-flight guard: without this, two calls landing during the same
-// cache-miss window (e.g. SSO's login-initiation and callback routes, a few
-// hundred ms apart) each independently decide the cache is stale and fire
-// their own /admin/login — found live during SSO verification, where the
-// second one tripped the rate limiter the first had just cleared. Every
-// concurrent caller now awaits the SAME in-flight refresh instead.
-let schedulerStrapiRefreshing: Promise<string | null> | null = null;
-async function schedulerStrapiToken(): Promise<string | null> {
-  if (Date.now() - schedulerStrapiTok.at > 25 * 60_000 || !schedulerStrapiTok.token) {
-    if (!schedulerStrapiRefreshing) {
-      schedulerStrapiRefreshing = (async () => {
-        try {
-          // Prefer refreshing the existing session over a fresh /admin/login —
-          // the refresh endpoint isn't behind the same brute-force rate
-          // limiter, and at this call frequency (every BOOKKEEPING_UIDS
-          // operation, not just a scheduler tick) a full re-login every cache
-          // expiry tripped it during Phase 6 verification.
-          if (schedulerStrapiTok.refresh) {
-            const rr = await strapiRefresh(schedulerStrapiTok.refresh);
-            if (rr) {
-              schedulerStrapiTok = { at: Date.now(), token: rr.token, refresh: rr.refresh ?? schedulerStrapiTok.refresh };
-              return schedulerStrapiTok.token;
-            }
-          }
-          if (!STRAPI_SCHEDULER_EMAIL || !STRAPI_SCHEDULER_PASSWORD) return null;
-          const r = await strapiLogin(STRAPI_SCHEDULER_EMAIL, STRAPI_SCHEDULER_PASSWORD);
-          // Only cache on success — a transient failure (Strapi briefly down,
-          // its login rate-limiter tripped) shouldn't lock bookkeeping out for
-          // the full cache window; retry on the very next call instead.
-          if (r.ok) schedulerStrapiTok = { at: Date.now(), token: r.token, refresh: r.refresh ?? null };
-          return schedulerStrapiTok.token;
-        } finally {
-          schedulerStrapiRefreshing = null;
-        }
-      })();
-    }
-    return schedulerStrapiRefreshing;
-  }
-  return schedulerStrapiTok.token;
-}
-let schedulerWpTok: string | null = null;
-async function schedulerWpToken(): Promise<string | null> {
-  // Only cache on SUCCESS — same fix as schedulerStrapiToken's own comment
-  // above already explains for the Strapi side. This used to cache `null`
-  // itself on a single failed login (WordPress briefly down, credentials
-  // not yet configured at boot) using `undefined` as the only "unset"
-  // sentinel — after that one failure, every WordPress-engine operation
-  // (user management, release publishing, plan-limit counting, tenant-term
-  // creation) silently failed or returned 0 for the rest of the process's
-  // life, since nothing ever retried. Application Passwords genuinely don't
-  // expire, so caching a real token for the process lifetime is still
-  // correct — it's caching the ABSENCE of one that was the bug.
-  if (schedulerWpTok) return schedulerWpTok;
-  if (!WORDPRESS_SCHEDULER_USERNAME || !WORDPRESS_SCHEDULER_APP_PASSWORD) return null;
-  const r = await wordpressLogin(WORDPRESS_SCHEDULER_USERNAME, WORDPRESS_SCHEDULER_APP_PASSWORD);
-  if (r.ok) schedulerWpTok = r.token;
-  return schedulerWpTok;
-}
+// The scheduler's service credentials (schedulerStrapiToken, schedulerWpToken) live in lib/serviceCredentials.ts, where
+// lib/engineAuth.ts can reach them too (C4 step 6: a person signed in through webx-control calls Strapi with this credential).
 
 /** Creating a new engine:"wordpress" tenant used to only create the Strapi
  * Tenant record — the matching wtenant TERM in the shared WordPress instance
