@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { legacySignInOff } from "@/lib/legacySignIn";
 import { cookies } from "next/headers";
 import { resolveSsoRuntimeConfig, ssoLogin } from "@/lib/cms/governance";
 import { exchangeCode } from "@/lib/oidc";
@@ -16,6 +17,8 @@ export async function GET(req: NextRequest) {
   if (!pending) return NextResponse.redirect(new URL("/login?error=sso_expired", req.url));
   const back = backToSignIn(req, pending.tenantKey);
   if (pending.via === "control") return back("sso_expired");
+  // C4 step 11: the old SSO is retired
+  if (legacySignInOff()) return back("legacy_retired");
 
   // The old SSO is only for a workspace that does not sign in through webx-control. The pending cookie is the browser's own (an
   // unsigned note of what the start route did), so it is not what decides: a workspace in "both" or "control" mode is refused

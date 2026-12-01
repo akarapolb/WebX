@@ -362,6 +362,219 @@ jobs:
           grep -vE '^ (GET|POST|PUT|DELETE|OPTIONS|HEAD) ' /tmp/webx-studio.log | tail -n 150
           tail -n 50 /tmp/control.log
 
+  # C4 step 11's "done means" (docs/c4-identity-plan.md): with the old sign-in retired (WEBX_LEGACY_SIGN_IN=off on Studio and
+  # Strapi), every workspace signing in through webx-control alone ("control"), and Strapi and WordPress checking webx-control's
+  # acting token, cross-tenant isolation (two Strapi and two WordPress workspaces), user management and MFA enforcement pass
+  # (e2e/tests/identity-retired.spec.ts). The real binaries throughout; a mock sign-in provider (e2e/support/mock-oidc.mjs).
+  e2e-identity:
+    runs-on: ubuntu-latest
+    env:
+      WP_COMPOSE: docker compose -f docker-compose.wordpress.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start WordPress, which checks webx-control's acting token (webx-control on the host, port 1400)
+        env:
+          STRAPI_INTERNAL_SECRET: ci-internal-secret
+          WP_DEV_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
+          WEBX_CONTROL_URL: http://host.docker.internal:1400
+          WEBX_CONTROL_ENGINE_TOKEN: ci-engine-token
+        run: $WP_COMPOSE up -d --build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: strapi-cms/package-lock.json
+      - working-directory: strapi-cms
+        run: npm ci
+      - name: Build webx-control
+        working-directory: webx-control
+        run: cargo build --release --locked
+      - name: Boot a freshly-seeded Strapi (ephemeral secrets, throwaway DB), with the old sign-in retired
+        working-directory: strapi-cms
+        env:
+          DATABASE_FILENAME: .tmp/ci.db
+          APP_KEYS: ci-key-a,ci-key-b
+          API_TOKEN_SALT: ci-api-token-salt
+          ADMIN_JWT_SECRET: ci-admin-jwt-secret
+          TRANSFER_TOKEN_SALT: ci-transfer-token-salt
+          JWT_SECRET: ci-jwt-secret
+          ENCRYPTION_KEY: ci-encryption-key
+          PII_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          MFA_ENABLED: "false"
+          WEBX_INTERNAL_SECRET: ci-internal-secret
+          WEBX_CONTROL_URL: http://localhost:1400
+          WEBX_CONTROL_SERVICE_TOKEN: ci-identity-service-token
+          WEBX_CONTROL_ENGINE_TOKEN: ci-engine-token
+          WEBX_LEGACY_SIGN_IN: "off"
+        run: npx strapi develop > /tmp/strapi.log 2>&1 &
+      - name: Start webx-control on every address (WordPress, in its container, reaches it through the Docker host)
+        working-directory: webx-control
+        env:
+          WEBX_CONTROL_SERVICE_TOKEN: ci-identity-service-token
+          WEBX_CONTROL_ADMIN_TOKEN: ci-identity-admin-token
+          WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
+          WEBX_CONTROL_ENGINE_TOKEN: ci-engine-token
+          WEBX_PII_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+        run: WEBX_CONTROL_SECRET_KEY="$(openssl rand -base64 32)" ./target/release/webx-control --db /tmp/control.db --port 1400 --host 0.0.0.0 > /tmp/control.log 2>&1 &
+      - name: Wait for wp-cli's bootstrap, then add the WordPress workspaces' terms and Studio's service account's application password
+        run: |
+          for i in $(seq 1 60); do
+            if $WP_COMPOSE logs wp-cli 2>/dev/null | grep -q '\[wp-bootstrap\] done'; then break; fi
+            if [ "$i" = 60 ]; then echo "the bootstrap did not finish"; $WP_COMPOSE logs --tail 80; exit 1; fi
+            sleep 5
+          done
+          wp() { $WP_COMPOSE exec -T -e WP_ALLOW_HTTP_APP_PASSWORDS=1 wp-cli wp --path=/var/www/html "$@"; }
+          for t in orst royalsociety; do wp term create wtenant "$t" --slug="$t"; done
+          pw=$(wp user application-password create wpadmin studio --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_SCHEDULER_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
+      - name: Wait for Strapi to finish booting and seeding
+        run: |
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:1337/api/tenants/keys > /dev/null; then echo "Strapi is up"; exit 0; fi
+            sleep 10
+          done
+          echo "Strapi did not become ready in time"; cat /tmp/strapi.log; exit 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webx-studio/package-lock.json
+      - working-directory: webx-studio
+        run: npm ci
+      - name: Boot webx-studio with the old sign-in retired and every engine checking the acting token
+        working-directory: webx-studio
+        env:
+          STRAPI_URL: http://localhost:1337
+          STRAPI_SCHEDULER_EMAIL: scheduler@webx.local
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          STRAPI_INTERNAL_SECRET: ci-internal-secret
+          WORDPRESS_URL: http://localhost:8081/wp-json
+          WORDPRESS_SCHEDULER_USERNAME: wpadmin
+          WORDPRESS_SCHEDULER_APP_PASSWORD: ${{ env.WP_SCHEDULER_APP_PASSWORD }}
+          WEBX_CONTROL_URL: http://localhost:1400
+          WEBX_CONTROL_SERVICE_TOKEN: ci-identity-service-token
+          WEBX_CONTROL_QUEUE: "1"
+          WEBX_CONTROL_IDENTITY: control
+          WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
+          WEBX_ENGINE_CHECKS_ACTING: "1"
+          WEBX_WORDPRESS_CHECKS_ACTING: "1"
+          WEBX_LEGACY_SIGN_IN: "off"
+          WEBX_AUTH_RATE_MAX: "1000"
+          WEBX_API_RATE_MAX: "6000"
+          PUBLIC_SITE_AUTO_REBUILD: "off"
+        run: npm run dev > /tmp/webx-studio.log 2>&1 &
+      - name: Wait for webx-studio to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000/login > /dev/null; then echo "webx-studio is up"; exit 0; fi
+            sleep 5
+          done
+          echo "webx-studio did not become ready in time"; cat /tmp/webx-studio.log; exit 1
+      - working-directory: e2e
+        run: npm ci
+      - working-directory: e2e
+        run: npx playwright install --with-deps chromium
+      - name: The old sign-in retired; isolation, user management and MFA enforcement through webx-control, Strapi and WordPress
+        working-directory: e2e
+        env:
+          AUDIT_CONTROL_URL: http://localhost:1400
+          AUDIT_CONTROL_ADMIN_TOKEN: ci-identity-admin-token
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          IDENTITY_WORDPRESS: "1"
+        run: npx playwright test tests/identity-retired.spec.ts
+      - if: failure()
+        run: |
+          grep -vE '^ (GET|POST|PUT|DELETE|OPTIONS|HEAD) ' /tmp/webx-studio.log | tail -n 150
+          tail -n 50 /tmp/control.log
+          $WP_COMPOSE logs --tail 60 wordpress
+
+  # The e2e suites that need only Strapi and Studio, which no job ran before (e2e/README.md suites 3, 5, 6 and the MFA one): user
+  # management and "Rebuild now", MFA enforcement, the agent's docked panel and workspace (a mocked backend), and the agent's real
+  # backend run against the mock model it starts on port 4010. The suites that need WordPress seeded with ORST's and the Royal
+  # Society's content and a built public site (public-site, dgahub-a11y, studio-roundtrip, wp-admin) are not here.
+  e2e-studio-suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: strapi-cms/package-lock.json
+      - working-directory: strapi-cms
+        run: npm ci
+      - name: Boot a freshly-seeded Strapi (ephemeral secrets, throwaway DB)
+        working-directory: strapi-cms
+        env:
+          DATABASE_FILENAME: .tmp/ci.db
+          APP_KEYS: ci-key-a,ci-key-b
+          API_TOKEN_SALT: ci-api-token-salt
+          ADMIN_JWT_SECRET: ci-admin-jwt-secret
+          TRANSFER_TOKEN_SALT: ci-transfer-token-salt
+          JWT_SECRET: ci-jwt-secret
+          ENCRYPTION_KEY: ci-encryption-key
+          PII_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          DGA_EDITOR_PASSWORD: ci-dga-pw-${{ github.run_id }}
+          PEA_EDITOR_PASSWORD: ci-pea-pw-${{ github.run_id }}
+          MFA_ENABLED: "false"
+          WEBX_INTERNAL_SECRET: ci-internal-secret
+        run: npx strapi develop > /tmp/strapi.log 2>&1 &
+      - name: Wait for Strapi to finish booting and seeding
+        run: |
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:1337/api/tenants/keys > /dev/null; then echo "Strapi is up"; exit 0; fi
+            sleep 10
+          done
+          echo "Strapi did not become ready in time"; cat /tmp/strapi.log; exit 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webx-studio/package-lock.json
+      - working-directory: webx-studio
+        run: npm ci
+      - name: Boot webx-studio against it, with the agent's model at the mock the agent suite starts
+        working-directory: webx-studio
+        env:
+          STRAPI_URL: http://localhost:1337
+          STRAPI_SCHEDULER_EMAIL: scheduler@webx.local
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          STRAPI_INTERNAL_SECRET: ci-internal-secret
+          LITELLM_URL: http://localhost:4010
+          LITELLM_KEY: ci-mock
+          WEBX_AUTH_RATE_MAX: "1000"
+          WEBX_API_RATE_MAX: "6000"
+        run: npm run dev > /tmp/webx-studio.log 2>&1 &
+      - name: Wait for webx-studio to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000/login > /dev/null; then echo "webx-studio is up"; exit 0; fi
+            sleep 5
+          done
+          echo "webx-studio did not become ready in time"; cat /tmp/webx-studio.log; exit 1
+      - working-directory: e2e
+        run: npm ci
+      - working-directory: e2e
+        run: npx playwright install --with-deps chromium
+      - name: User management, MFA enforcement, the agent panel and the agent's real run
+        working-directory: e2e
+        env:
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          DGA_EDITOR_PASSWORD: ci-dga-pw-${{ github.run_id }}
+          PEA_EDITOR_PASSWORD: ci-pea-pw-${{ github.run_id }}
+        run: |
+          status=0
+          npx playwright test tests/user-management.spec.ts tests/mfa-enforcement.spec.ts || status=1
+          npx playwright test tests/agent-panel.spec.ts || status=1
+          npx playwright test tests/agent.spec.ts || status=1
+          exit $status
+      - if: failure()
+        run: |
+          grep -vE '^ (GET|POST|PUT|DELETE|OPTIONS|HEAD) ' /tmp/webx-studio.log | tail -n 150
+
   # Track C1: the engine conformance suite against WordPress (webx-studio/tests/conformance/wordpress.conformance.test.ts),
   # with the Strapi that WordPress asks which tenant an editor belongs to (mu-plugins/custom-role-enforcement.php).
   # WordPress is built from wordpress/ and installed by wordpress/bootstrap.sh, as docker-compose.wordpress.yml does for

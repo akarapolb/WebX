@@ -235,6 +235,11 @@ async function actingIdentity(strapi: any, reqCtx: any): Promise<Acting | null> 
       signed: c,
     };
   }
+  // C4 step 11: once the engines' own sign-in is retired (WEBX_LEGACY_SIGN_IN=off) every workspace signs in through webx-control,
+  // and the old unsigned headers are believed nowhere (WEBX_LEGACY_ACTING no longer brings them back)
+  if (process.env.WEBX_LEGACY_SIGN_IN === 'off') {
+    throw new errors.ForbiddenError("The old acting headers are retired: who is acting is believed only from webx-control's signed token (X-WebX-Acting).");
+  }
   if (cfg && process.env.WEBX_LEGACY_ACTING !== '1') {
     if (!validTenantKey(tenantKey)) throw new errors.ForbiddenError('The acting workspace is not named.');
     let mode: string;

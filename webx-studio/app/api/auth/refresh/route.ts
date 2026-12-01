@@ -4,6 +4,7 @@
 // C4 step 6: a session made by webx-control is refreshed there (its refresh cookie is sent to /api/auth only, and never from
 // another site). The answer says when the new access token expires, so SessionKeeper refreshes again two minutes before.
 import { NextResponse } from "next/server";
+import { legacySignInOff } from "@/lib/legacySignIn";
 import { cookies } from "next/headers";
 import { strapiRefresh, sessionEngine } from "@/lib/strapi";
 import { SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL } from "@/lib/config";
@@ -31,6 +32,9 @@ export async function POST() {
       return NextResponse.json({ ok: false }, { status: 401 });
     }
   }
+
+  // C4 step 11: an engine session is not refreshed once the engines' own sign-in is retired
+  if (legacySignInOff()) return NextResponse.json({ ok: false, reason: "legacy_retired" }, { status: 410 });
 
   if ((await sessionEngine()) === "wordpress") {
     // Application Passwords don't expire or rotate — nothing to refresh.

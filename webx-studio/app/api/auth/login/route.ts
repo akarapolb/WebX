@@ -5,6 +5,7 @@ import { wordpressLogin } from "@/lib/wordpress";
 import { SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL, ENGINE_COOKIE, MFA_PENDING_COOKIE, MFA_PENDING_TTL } from "@/lib/config";
 import { isMfaEnabled, rosterTenantKeyOf } from "@/lib/cms/governance";
 import { clearControlCookies, endCurrentControlSession, identity } from "@/lib/identity";
+import { legacyGone, legacySignInOff } from "@/lib/legacySignIn";
 
 /** C4 step 6, WEBX_CONTROL_IDENTITY=control: a member of a workspace that signs in only through webx-control (its mode is
  * "control") may not use the old password sign-in. C4 step 7 review, in any workspace that signs in through webx-control ("both"
@@ -36,6 +37,8 @@ async function passwordRefusedFor(email: string): Promise<NextResponse | null> {
 }
 
 export async function POST(req: Request) {
+  // C4 step 11: the engines' own sign-in retired
+  if (legacySignInOff()) return legacyGone();
   const { email, password, engine } = await req.json().catch(() => ({}));
   if (!email || !password) {
     return NextResponse.json({ error: "Email and password required" }, { status: 400 });

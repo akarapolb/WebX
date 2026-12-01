@@ -204,6 +204,9 @@ jobs:
       # C6: the public sites' rebuild trigger, with a fake build hook (src/rebuilds.rs)
       - name: The rebuild trigger in webx-control
         run: node webx-control/tools/rebuilds-test.mjs
+      # C4 step 11: retiring the old sign-in (a dry run, the soak, the kept accounts), with a fake Strapi and WordPress
+      - name: Retiring the old sign-in, on the real binary
+        run: node webx-control/tools/retire-legacy-test.mjs
       - name: Copying Strapi's users, sign-in settings and custom roles into webx-control
         run: node webx-control/tools/migrate-users-test.mjs
       - name: The second factor in webx-control, and copying Strapi's

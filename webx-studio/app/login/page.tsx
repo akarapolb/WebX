@@ -18,6 +18,7 @@ const SSO_ERRORS: Record<string, string> = {
   sso_unavailable: "The sign-in service cannot be reached — please try again shortly.",
   unknown_workspace: "There is no workspace with that name.",
   control_engine_not_ready: "This workspace cannot be opened with your organisation's account yet.",
+  legacy_retired: "Signing in with an engine account has been retired: sign in with your organisation's account.",
   not_a_member: "Your account is not a member of this workspace. Ask one of its administrators to add you.",
   unknown_user: "There is no account for you in this workspace. Ask one of its administrators to add you.",
   user_disabled: "Your account is disabled.",

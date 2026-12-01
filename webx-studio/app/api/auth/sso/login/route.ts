@@ -5,6 +5,7 @@ import { buildAuthorizationRequest } from "@/lib/oidc";
 import { identity } from "@/lib/identity";
 import { controlCallbackUrl } from "@/lib/controlSignIn";
 import { engineActsForControl } from "@/lib/controlEngines";
+import { legacySignInOff } from "@/lib/legacySignIn";
 import { SSO_PENDING_COOKIE, SSO_PENDING_TTL } from "@/lib/config";
 
 const back = (req: NextRequest, tenantKey: string, error: string) =>
@@ -50,6 +51,8 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // C4 step 11: the old SSO (an engine account per person) is retired; only a workspace that signs in through webx-control signs in
+  if (legacySignInOff()) return back(req, tenantKey, "legacy_retired");
   const cfg = await resolveSsoRuntimeConfig(tenantKey);
   if (!cfg) return back(req, tenantKey, "sso_disabled");
 

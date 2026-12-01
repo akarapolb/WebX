@@ -15,6 +15,7 @@ import { controlSession, hasControlCookie, identity, type ControlSession } from 
 import { schedulerStrapiToken, schedulerWpToken } from "./serviceCredentials";
 import { rustChecksActing, wordpressChecksActing } from "./controlEngines";
 import { workspaceCredential } from "./workspaceCredentials";
+import { legacySignInOff } from "./legacySignIn";
 
 /** The engines these credentials are for. */
 export type EngineKind = "strapi" | "wordpress" | "rust";
@@ -55,6 +56,8 @@ export async function engineAuth(engine: EngineKind = "strapi"): Promise<EngineA
   if (cs) return controlEngineAuth(cs, engine);
   // a webx-control cookie whose session is not good is never an engine session (fail closed)
   if (await hasControlCookie()) return null;
+  // C4 step 11: a leftover engine session cookie reaches no engine once the engines' own sign-in is retired
+  if (legacySignInOff()) return null;
   return legacyEngineAuth();
 }
 

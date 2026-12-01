@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { legacyGone, legacySignInOff } from "@/lib/legacySignIn";
 import { cookies } from "next/headers";
 import { verifyLoginMfaCode } from "@/lib/cms/governance";
 import { CmsError } from "@/lib/cms/types";
@@ -41,6 +42,8 @@ export async function POST(req: Request) {
     }
   }
 
+  // C4 step 11: the engines' own sign-in, and its second step, retired
+  if (legacySignInOff()) return legacyGone();
   const pending = jar.get(MFA_PENDING_COOKIE)?.value;
   if (!pending) return NextResponse.json({ error: "Session expired — please sign in again" }, { status: 401 });
 

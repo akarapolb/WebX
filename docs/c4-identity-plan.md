@@ -926,6 +926,33 @@ still `legacy`.** What was built, and where it differs from the list:
   it with `wordpress/bootstrap.sh` and makes editors with application passwords with wp-cli, so `e2e-identity` can start it the same way.
 - Irreversible parts run behind an explicit operator command with a dry run. Rollback after this step is a restore from backup.
 
+**Step 11 status, 2026-12-01: built and tested, not run.** It may only run after every workspace has been on `control` for the
+agreed soak (D23), and none has switched yet. What was built:
+- `webx-control/tools/retire-legacy.mjs`: a dry run unless `--apply`. It refuses to apply while any workspace is not on `control` or
+  has not been on it for `--soak-days` (30), and without `--keep <the emergency Strapi super admin>` (D21). Applied, it sets every
+  person's Strapi account inactive (never a service account, `svc-<key>@<domain>` included, or the kept one) and deletes the old SSO's
+  shadow passwords (`sso-credential`), so nothing is left under `WEBX_ENCRYPTION_KEY`, which the operator then rotates. In WordPress it
+  revokes every person's application passwords and makes them subscribers (D19), never a service user or `--keep-wp`. It writes
+  `legacy_retired` in webx-control's audit log. `purge-mfa` deletes Strapi's old second-factor enrolments only 30 days after that row.
+- `WEBX_LEGACY_SIGN_IN=off`, set by the operator after the tool has run:
+  - Studio's password sign-in, its second step, the old SSO's start and callback and an engine session's refresh answer 410
+    (`lib/legacySignIn.ts`), and a leftover engine session cookie reaches no engine;
+  - Strapi believes the old unsigned acting headers nowhere (`WEBX_LEGACY_ACTING` no longer brings them back).
+  - Strapi's MFA gate now compares the internal secret in constant time.
+- **Differs:** the 30 days of read-only `mfa-enrollment` rows are kept by nothing writing them once the old sign-in is off, rather
+  than by a lock on the type. The security review's sign-off is the operator's, before `--apply`.
+- Proof:
+  - `tools/retire-legacy-test.mjs` on the real binary with a fake Strapi and WordPress (13 checks: dry run, the soak, the kept
+    accounts, what is set inactive, revoked and deleted, the audit row, the 30 days);
+  - Studio's `tests/legacy-retired.test.ts`;
+  - the CI job `e2e-identity`, which runs `e2e/tests/identity-retired.spec.ts` with every workspace on `control`, the old sign-in
+    retired, and Strapi and WordPress checking the token: the password sign-in answers 410; isolation for two Strapi and two
+    WordPress workspaces; an administrator adds, changes and takes out a person through webx-control; and past a grace period
+    backdated in webx-control a person without a factor gets a session that may only set one up. The login helper goes through the
+    mock provider.
+  - The plan's three older specs (`user-management`, `mfa-enforcement`, `cross-tenant-isolation`) still drive the old sign-in, which
+    they test until the retirement. That spec covers what they cover, through webx-control.
+
 **Cutover gates.** A Strapi workspace may go to `both` after step 7 and to `control` after step 8; a WordPress workspace
 after step 9. First a test workspace on `both` with the mock IdP and a real Keycloak (manual), then DGA on `both`, then
 `control`. No workspace switches before the review of this plan and of steps 1, 2 and 6 has happened (the plan's review was answered on
