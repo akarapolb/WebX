@@ -128,12 +128,23 @@ never carry a path. Metadata is in the store's `media` table.
 | `PUT /write/_media/<documentId>` body `{caption, alt, tags}` | a key left out stays; `null` clears it |
 | `DELETE /write/_media/<documentId>` | removes the row and the file |
 
-An asset is `{id, documentId, url, thumbnailUrl, mime, name, size, width, height, caption, alt, tags}`
+An asset is `{id, documentId, url, thumbnailUrl, mime, name, size, width, height, formats, caption, alt, tags}`
 with a relative `url` (`/uploads/<tenant>/...`). `width` and `height` (pixels)
 are read from the header of a PNG, GIF, JPEG or WebP upload, `null` for any other
-file; a database made before this gets the two columns added at start. Resized
-thumbnails are **not done**: they need an image decoder/encoder (the `image`
-crate, a large dependency tree), so `thumbnailUrl` is the file itself.
+file; a database made before this gets the columns added at start.
+
+A JPEG, PNG or WebP upload gets Strapi's resized formats, made as Strapi makes
+them: `thumbnail` fits inside 245 x 156, and `large`, `medium` and `small` fit
+inside 1000, 750 and 500 pixels square, each only when the image is bigger than
+it, in the image's own format (a JPEG at quality 80). They are files beside the
+image (`thumbnail_<file>`, `large_<file>`, ...), listed in `formats` in Strapi's
+shape, `{name, hash, ext, mime, path, width, height, size, sizeInBytes, url}`
+(`size` in KB to two decimals); `formats` is `null` when none was made.
+`thumbnailUrl` is the thumbnail's url when there is one, else the file itself.
+Deleting the image deletes its formats. Unlike Strapi, a GIF (resizing would
+drop its animation), a TIFF or an image over 40 megapixels gets no formats, and
+the original is kept as uploaded (Strapi may swap in a smaller re-encoded copy).
+Resizing uses the `image` crate with only its JPEG, PNG and WebP codecs.
 
 ### Unique fields
 

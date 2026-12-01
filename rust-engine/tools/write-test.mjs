@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const i = process.argv.indexOf("--port");
@@ -53,6 +54,18 @@ async function up() {
   throw new Error("engine did not start");
 }
 async function down() { engine.kill("SIGTERM"); await engine.done; }
+
+/** A real `w` x `h` RGB PNG (a gradient), made here: the engine reads and resizes it. */
+function rgbPng(w, h) {
+  const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type, data) => { const t = Buffer.from(type); const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const sum = Buffer.alloc(4); sum.writeUInt32BE(crc(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, sum]); };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * (w * 3 + 1) + 1 + x * 3; raw[i] = x % 256; raw[i + 1] = y % 256; raw[i + 2] = 128; }
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
 
 const call = async (method, path, token, body) => {
   const res = await fetch(`${BASE}${path}`, {
@@ -134,6 +147,25 @@ try {
   const file = await fetch(`${BASE}${upj.data.url}`);
   check("the file is served from /uploads, byte for byte", file.status === 200 && Buffer.from(await file.arrayBuffer()).equals(png));
   const mid = upj.data.documentId;
+  check("a small image has no formats (smaller than every one), and shows itself", upj.data.formats === null && upj.data.thumbnailUrl === upj.data.url, JSON.stringify(upj.data));
+
+  // R4: Strapi's formats of a large image: a thumbnail inside 245 x 156, and large, medium and small inside 1000, 750 and 500
+  const big = rgbPng(1200, 800);
+  const bigRes = await fetch(`${BASE}/write/_media?name=photo.png`, { method: "POST", headers: { authorization: `Bearer ${dga}`, "content-type": "image/png" }, body: big });
+  const bigj = (await bigRes.json()).data;
+  const fmt = bigj?.formats ?? {};
+  const dims = (k) => [fmt[k]?.width, fmt[k]?.height].join("x");
+  check("a large image gets Strapi's four formats, each its own size", bigRes.status === 200 && dims("thumbnail") === "234x156" && dims("large") === "1000x667" && dims("medium") === "750x500" && dims("small") === "500x333", JSON.stringify(fmt));
+  check("in Strapi's shape", fmt.thumbnail?.name === "thumbnail_photo.png" && fmt.thumbnail?.mime === "image/png" && fmt.thumbnail?.ext === ".png" && fmt.thumbnail?.path === null && typeof fmt.thumbnail?.size === "number" && fmt.thumbnail?.url.startsWith("/uploads/dga/thumbnail_"), JSON.stringify(fmt.thumbnail));
+  check("and the library shows the thumbnail", bigj?.thumbnailUrl === fmt.thumbnail?.url);
+  let served = true;
+  for (const k of ["thumbnail", "large", "medium", "small"]) {
+    const r = await fetch(`${BASE}${fmt[k]?.url}`);
+    const b = Buffer.from(await r.arrayBuffer());
+    served &&= r.status === 200 && b.length === fmt[k].sizeInBytes && b.readUInt32BE(16) === fmt[k].width && b.readUInt32BE(20) === fmt[k].height;
+  }
+  check("each format is a real PNG of its size, served from /uploads", served);
+  check("deleting the image deletes its formats", (await call("DELETE", `/write/_media/${bigj?.documentId}`, dga)).status === 200 && (await fetch(`${BASE}${fmt.thumbnail?.url}`)).status === 404 && (await fetch(`${BASE}${fmt.large?.url}`)).status === 404);
   check("media upload without a token: 401", (await fetch(`${BASE}/write/_media?name=x`, { method: "POST", body: png })).status === 401);
   check("empty upload: 400", (await fetch(`${BASE}/write/_media?name=x`, { method: "POST", headers: { authorization: `Bearer ${dga}` } })).status === 400);
   const mu = await call("PUT", `/write/_media/${mid}`, dga, { caption: "Our logo", tags: "brand" });

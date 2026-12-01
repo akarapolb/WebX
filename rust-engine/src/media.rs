@@ -3,6 +3,15 @@
 //! route serves them unchanged; their metadata (name, mime, caption, alt text,
 //! tags) is in the store's `media` table. Every call is scoped to the tenant of
 //! the bearer token; another tenant's asset is a 404.
+//!
+//! An uploaded JPEG, PNG or WebP image gets Strapi's formats, made as Strapi
+//! makes them (`make_formats`): a `thumbnail` that fits inside 245 x 156, and
+//! `large`, `medium` and `small` that fit inside 1000, 750 and 500 pixels
+//! square, each only when the image is bigger than that, in the image's own
+//! format, beside it in the tenant's folder. They come back as Strapi gives
+//! them (`formats`, each {name, hash, ext, mime, path, width, height, size,
+//! sizeInBytes, url}) and go with the image when it is deleted. A GIF keeps no
+//! formats (resizing one would drop its animation), nor does anything else.
 use crate::db::{Connection, OptionalExtension};
 use crate::params;
 use serde_json::{json, Value};
@@ -12,21 +21,96 @@ CREATE TABLE IF NOT EXISTS media(
   id INTEGER PRIMARY KEY AUTOINCREMENT, document_id TEXT NOT NULL UNIQUE, tenant TEXT NOT NULL,
   name TEXT NOT NULL, mime TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL,
   caption TEXT, alt TEXT, tags TEXT, created_at TEXT NOT NULL,
-  width INTEGER, height INTEGER
+  width INTEGER, height INTEGER, formats TEXT
 );
 CREATE INDEX IF NOT EXISTS media_tenant ON media(tenant, id);
 ";
 
-/// Creates the table, and adds width/height to a table made before they existed.
+/// Creates the table, and adds width, height and formats to a table made before they existed.
 pub fn ensure(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(DDL).map_err(e)?;
     let cols = conn.columns("media").map_err(e)?;
-    for c in ["width", "height"] {
+    for (c, ty) in [("width", "INTEGER"), ("height", "INTEGER"), ("formats", "TEXT")] {
         if !cols.iter().any(|x| x == c) {
-            conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {c} INTEGER;")).map_err(e)?;
+            conn.execute_batch(&format!("ALTER TABLE media ADD COLUMN {c} {ty};")).map_err(e)?;
         }
     }
     Ok(())
+}
+
+/// Strapi's thumbnail box, and its responsive breakpoints (largest first).
+const THUMBNAIL: (u32, u32) = (245, 156);
+const BREAKPOINTS: [(&str, u32); 3] = [("large", 1000), ("medium", 750), ("small", 500)];
+/// An image with more pixels than this is kept as it is: decoding it would take too much memory.
+const MAX_PIXELS: u64 = 40_000_000;
+
+/// Size in kilobytes as Strapi gives it: bytes / 1000, two decimals.
+fn kb(bytes: usize) -> f64 {
+    (bytes as f64 / 10.0).round() / 100.0
+}
+
+/// Makes Strapi's formats of an image just saved as `file` (in `dir`, the tenant's folder; `name` is what it was uploaded as) and
+/// returns the `formats` object to keep, or None when there are none: not a JPEG, PNG or WebP, too large to decode, damaged, or
+/// smaller than every format. A format that cannot be made is left out; the upload never fails over one.
+pub fn make_formats(dir: &std::path::Path, tenant: &str, file: &str, name: &str, bytes: &[u8]) -> Option<Value> {
+    use image::{imageops::FilterType, DynamicImage, ImageFormat};
+    let fmt = image::guess_format(bytes).ok()?;
+    let mime = match fmt {
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Png => "image/png",
+        ImageFormat::WebP => "image/webp",
+        _ => return None,
+    };
+    let (w, h) = dimensions(bytes)?;
+    let mut wanted: Vec<(&str, u32, u32)> = Vec::new();
+    if w > THUMBNAIL.0 || h > THUMBNAIL.1 {
+        wanted.push(("thumbnail", THUMBNAIL.0, THUMBNAIL.1));
+    }
+    for (key, bp) in BREAKPOINTS {
+        if w > bp || h > bp {
+            wanted.push((key, bp, bp));
+        }
+    }
+    if wanted.is_empty() || (w as u64) * (h as u64) > MAX_PIXELS {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), fmt);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let ext = file.rsplit_once('.').map(|(_, x)| format!(".{}", x.to_ascii_lowercase())).unwrap_or_default();
+    let mut out = serde_json::Map::new();
+    for (key, bw, bh) in wanted {
+        let r = img.resize(bw, bh, FilterType::CatmullRom);
+        let mut buf: Vec<u8> = Vec::new();
+        let made = match fmt {
+            // Strapi's (sharp's) default quality for a JPEG; a JPEG has no alpha
+            ImageFormat::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 80).encode_image(&r.to_rgb8()).is_ok(),
+            ImageFormat::Png => r.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png).is_ok(),
+            _ => DynamicImage::ImageRgba8(r.to_rgba8()).write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::WebP).is_ok(),
+        };
+        let f = format!("{key}_{file}");
+        if !made || std::fs::write(dir.join(&f), &buf).is_err() {
+            continue;
+        }
+        let hash = f.rsplit_once('.').map_or(f.as_str(), |(stem, _)| stem).to_string();
+        out.insert(key.to_string(), json!({
+            "name": format!("{key}_{name}"), "hash": hash, "ext": ext, "mime": mime, "path": null,
+            "width": r.width(), "height": r.height(), "size": kb(buf.len()), "sizeInBytes": buf.len(), "url": url_of(tenant, &f),
+        }));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// The files of an asset's formats, in its tenant's folder (to delete with it).
+pub fn format_files(a: &Asset) -> Vec<String> {
+    let Some(v) = a.formats.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return vec![] };
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, f)| f.get("url").and_then(Value::as_str).and_then(|u| u.rsplit('/').next()).map(safe))
+        .collect()
 }
 
 /// Width and height in pixels, read from the header of a PNG, GIF, JPEG or
@@ -89,6 +173,8 @@ pub struct Asset {
     pub tags: Option<String>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    /// Strapi's formats (`make_formats`), as JSON text; None when the asset has none
+    pub formats: Option<String>,
 }
 
 fn e<E: std::fmt::Display>(x: E) -> String {
@@ -108,19 +194,23 @@ pub fn url_of(tenant: &str, file: &str) -> String {
 
 pub fn to_json(tenant: &str, a: &Asset) -> Value {
     let url = url_of(tenant, &a.file);
-    json!({"id": a.id, "documentId": a.document_id, "url": url, "thumbnailUrl": url, "mime": a.mime, "name": a.name,
-        "size": a.size, "width": a.width, "height": a.height, "caption": a.caption, "alt": a.alt, "tags": a.tags})
+    let formats = a.formats.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
+    // the thumbnail where there is one, as Studio's media library shows it; the file itself otherwise
+    let thumbnail = formats.get("thumbnail").and_then(|t| t.get("url")).and_then(Value::as_str).map_or_else(|| url.clone(), str::to_string);
+    json!({"id": a.id, "documentId": a.document_id, "url": url, "thumbnailUrl": thumbnail, "mime": a.mime, "name": a.name,
+        "size": a.size, "width": a.width, "height": a.height, "formats": formats, "caption": a.caption, "alt": a.alt, "tags": a.tags})
 }
 
 fn row(r: &crate::db::Row) -> crate::db::Result<Asset> {
-    Ok(Asset { id: r.get(0)?, document_id: r.get(1)?, name: r.get(2)?, mime: r.get(3)?, file: r.get(4)?, size: r.get(5)?, caption: r.get(6)?, alt: r.get(7)?, tags: r.get(8)?, width: r.get(9)?, height: r.get(10)? })
+    Ok(Asset { id: r.get(0)?, document_id: r.get(1)?, name: r.get(2)?, mime: r.get(3)?, file: r.get(4)?, size: r.get(5)?, caption: r.get(6)?, alt: r.get(7)?, tags: r.get(8)?, width: r.get(9)?, height: r.get(10)?, formats: r.get(11)? })
 }
-const COLS: &str = "id, document_id, name, mime, file, size, caption, alt, tags, width, height";
+const COLS: &str = "id, document_id, name, mime, file, size, caption, alt, tags, width, height, formats";
 
 #[allow(clippy::too_many_arguments)]
-pub fn insert(conn: &Connection, tenant: &str, document_id: &str, name: &str, mime: &str, file: &str, size: i64, dims: Option<(u32, u32)>, now: &str) -> Result<Asset, String> {
+pub fn insert(conn: &Connection, tenant: &str, document_id: &str, name: &str, mime: &str, file: &str, size: i64, dims: Option<(u32, u32)>, formats: Option<&Value>, now: &str) -> Result<Asset, String> {
     let (w, h) = dims.map_or((None, None), |(w, h)| (Some(w as i64), Some(h as i64)));
-    conn.execute("INSERT INTO media(document_id, tenant, name, mime, file, size, created_at, width, height) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![document_id, tenant, name, mime, file, size, now, w, h]).map_err(e)?;
+    let formats = formats.map(Value::to_string);
+    conn.execute("INSERT INTO media(document_id, tenant, name, mime, file, size, created_at, width, height, formats) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![document_id, tenant, name, mime, file, size, now, w, h, formats]).map_err(e)?;
     get(conn, tenant, document_id)?.ok_or_else(|| "media: row vanished".to_string())
 }
 
@@ -179,7 +269,7 @@ mod tests {
         c
     }
     fn add(c: &Connection, tenant: &str, id: &str, name: &str) -> Asset {
-        insert(c, tenant, id, name, "image/png", &format!("{id}-{name}"), 3, None, "2026-01-01T00:00:00.000Z").unwrap()
+        insert(c, tenant, id, name, "image/png", &format!("{id}-{name}"), 3, None, None, "2026-01-01T00:00:00.000Z").unwrap()
     }
 
     #[test]
@@ -209,7 +299,7 @@ mod tests {
     #[test]
     fn dimensions_are_stored_and_returned() {
         let c = db();
-        let a = insert(&c, "dga", "a1", "x.png", "image/png", "f", 3, Some((30, 20)), "2026-01-01T00:00:00.000Z").unwrap();
+        let a = insert(&c, "dga", "a1", "x.png", "image/png", "f", 3, Some((30, 20)), None, "2026-01-01T00:00:00.000Z").unwrap();
         let j = to_json("dga", &a);
         assert_eq!((j["width"].as_i64(), j["height"].as_i64()), (Some(30), Some(20)));
         assert!(to_json("dga", &add(&c, "dga", "a2", "y.pdf"))["width"].is_null());
@@ -223,6 +313,72 @@ mod tests {
         ensure(&c).unwrap();
         ensure(&c).unwrap();
         assert!(get(&c, "dga", "o").unwrap().unwrap().width.is_none());
+    }
+
+    /// An image of `w` x `h` in `fmt`, as bytes.
+    fn picture(w: u32, h: u32, fmt: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, 120]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut buf), fmt).unwrap();
+        buf
+    }
+    fn folder(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("webx-formats-{tag}-{}", crate::write::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn size_of(f: &Value, key: &str) -> (u64, u64) {
+        (f[key]["width"].as_u64().unwrap(), f[key]["height"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn a_large_image_gets_every_format_strapi_makes_in_its_own_format() {
+        let d = folder("png");
+        let bytes = picture(1200, 800, image::ImageFormat::Png);
+        std::fs::write(d.join("ab12cd-photo.png"), &bytes).unwrap();
+        let f = make_formats(&d, "dga", "ab12cd-photo.png", "photo.png", &bytes).unwrap();
+        assert_eq!(size_of(&f, "thumbnail"), (234, 156), "inside 245 x 156");
+        assert_eq!(size_of(&f, "large"), (1000, 667));
+        assert_eq!(size_of(&f, "medium"), (750, 500));
+        assert_eq!(size_of(&f, "small"), (500, 333));
+        let t = &f["thumbnail"];
+        assert_eq!(t["name"], "thumbnail_photo.png");
+        assert_eq!(t["hash"], "thumbnail_ab12cd-photo");
+        assert_eq!((t["ext"].as_str(), t["mime"].as_str()), (Some(".png"), Some("image/png")));
+        assert!(t["path"].is_null());
+        assert_eq!(t["url"], "/uploads/dga/thumbnail_ab12cd-photo.png");
+        let on_disk = std::fs::read(d.join("thumbnail_ab12cd-photo.png")).unwrap();
+        assert_eq!(t["sizeInBytes"].as_u64(), Some(on_disk.len() as u64));
+        assert_eq!(dimensions(&on_disk), Some((234, 156)), "a real image of that size");
+        let a = Asset { id: 1, document_id: "d".into(), name: "photo.png".into(), mime: "image/png".into(), file: "ab12cd-photo.png".into(), size: 1, caption: None, alt: None, tags: None, width: Some(1200), height: Some(800), formats: Some(f.to_string()) };
+        let mut files = format_files(&a);
+        files.sort();
+        assert_eq!(files, ["large_ab12cd-photo.png", "medium_ab12cd-photo.png", "small_ab12cd-photo.png", "thumbnail_ab12cd-photo.png"]);
+        let j = to_json("dga", &a);
+        assert_eq!(j["thumbnailUrl"], "/uploads/dga/thumbnail_ab12cd-photo.png", "the library shows the thumbnail");
+        assert_eq!(j["formats"]["small"]["width"], 500);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_format_is_made_only_when_the_image_is_bigger_than_it() {
+        let d = folder("jpg");
+        let jpg = picture(800, 600, image::ImageFormat::Jpeg);
+        let f = make_formats(&d, "dga", "x-a.jpg", "a.jpg", &jpg).unwrap();
+        let mut keys: Vec<&str> = f.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["medium", "small", "thumbnail"], "800 wide: no large");
+        assert_eq!(f["medium"]["mime"], "image/jpeg");
+        assert_eq!(dimensions(&std::fs::read(d.join("medium_x-a.jpg")).unwrap()), Some((750, 563)));
+        let only_thumb = make_formats(&d, "dga", "y-b.png", "b.png", &picture(400, 300, image::ImageFormat::Png)).unwrap();
+        assert_eq!(only_thumb.as_object().unwrap().len(), 1);
+        assert!(make_formats(&d, "dga", "z-c.png", "c.png", &picture(200, 100, image::ImageFormat::Png)).is_none(), "smaller than every format");
+        assert!(make_formats(&d, "dga", "w-d.pdf", "d.pdf", b"%PDF-1.4 not an image").is_none());
+        assert!(make_formats(&d, "dga", "g.gif", "g.gif", b"GIF89a\x20\x00\x10\x00").is_none(), "a GIF keeps its animation");
+        let webp = picture(600, 300, image::ImageFormat::WebP);
+        let wf = make_formats(&d, "dga", "v-e.webp", "e.webp", &webp).unwrap();
+        assert_eq!((wf["small"]["mime"].as_str(), size_of(&wf, "small")), (Some("image/webp"), (500, 250)));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

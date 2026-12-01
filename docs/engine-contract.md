@@ -282,7 +282,7 @@ The Rust engine (`rust-engine/`, started with `--db`) exposes the same
 operations as `/write/<plural>[/<documentId>[/publish|unpublish]]` instead of
 Strapi's admin paths, with a per-tenant bearer token instead of an admin login;
 see `rust-engine/README.md`. An adapter for it maps the `CmsAdapter` calls above
-onto these, media included (`/write/_media`, an image's `width` and `height` are read from its header on upload; thumbnails are not generated, `thumbnailUrl` is the file); users are not in it (control plane, C2).
+onto these, media included (`/write/_media`, an image's `width` and `height` are read from its header on upload; a JPEG, PNG or WebP upload gets Strapi's `formats`, `thumbnail`, `large`, `medium` and `small`, at Strapi's sizes and in its object shape, and `thumbnailUrl` is the thumbnail); users are not in it (control plane, C2).
 With webx-control's link set it also needs `X-WebX-Acting` (section 8a) for its token's tenant on every `/write` call; Studio
 reaches a Rust workspace only that way (`WEBX_RUST_URL`, `WEBX_RUST_CHECKS_ACTING=1`).
 

@@ -315,7 +315,6 @@ async fn write_api(State(app): State<Shared>, method: Method, headers: HeaderMap
 /// R4, /write/_media: upload (raw body, ?name=), library list, edit, delete. Tenant-scoped.
 #[allow(clippy::too_many_arguments)]
 fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &str, rest: &[&str], q: &std::collections::HashMap<&str, &str>, headers: &HeaderMap, body: &Bytes, owner: Option<&str>) -> Response {
-    let c = conn.lock().unwrap();
     let fail = |m: String| error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", &m);
     let dir = std::path::Path::new(&app.uploads).join(media::safe(tenant));
     let num = |k: &str, d: usize| q.get(k).and_then(|v| v.parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(d);
@@ -326,7 +325,21 @@ fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &
             let mime = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
             let file = format!("{}-{}", write::random_hex(6), media::safe(&name));
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&file), body)) { return fail(format!("cannot save the file: {e}")); }
-            match media::insert(&c, tenant, &write::random_hex(12), &name, &mime, &file, body.len() as i64, media::dimensions(&body), &write::now_iso()) {
+            // Strapi's formats of an image, made before the store is locked: resizing a large image takes a moment,
+            // so the runtime moves its other tasks off this thread meanwhile (as src/db.rs does)
+            let make = || media::make_formats(&dir, tenant, &file, &name, body);
+            let formats = match tokio::runtime::Handle::try_current() {
+                Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(make),
+                _ => make(),
+            };
+            let c = conn.lock().unwrap();
+            let made = media::insert(&c, tenant, &write::random_hex(12), &name, &mime, &file, body.len() as i64, media::dimensions(body), formats.as_ref(), &write::now_iso());
+            if made.is_err() {
+                for f in formats.iter().flat_map(|v| v.as_object()).flatten().filter_map(|(_, f)| f["url"].as_str()).filter_map(|u| u.rsplit('/').next()) {
+                    let _ = std::fs::remove_file(dir.join(media::safe(f)));
+                }
+            }
+            match made {
                 Ok(a) => {
                     // made for someone (src/acting.rs): theirs, for an author's "own"
                     if let Some(o) = owner {
@@ -338,6 +351,7 @@ fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &
             }
         }
         ("GET", []) => {
+            let c = conn.lock().unwrap();
             let (page, size) = (num("page", 1), num("pageSize", 25).min(100));
             let search = q.get("search").map(|v| query::percent_decode(v));
             match media::list(&c, tenant, search.as_deref(), page, size) {
@@ -346,17 +360,23 @@ fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &
                 Err(m) => fail(m),
             }
         }
-        ("GET", [id]) => match media::get(&c, tenant, id) { Ok(Some(a)) => Json(json!({"data": media::to_json(tenant, &a), "meta": {}})).into_response(), Ok(None) => not_found(), Err(m) => fail(m) },
+        ("GET", [id]) => match media::get(&conn.lock().unwrap(), tenant, id) { Ok(Some(a)) => Json(json!({"data": media::to_json(tenant, &a), "meta": {}})).into_response(), Ok(None) => not_found(), Err(m) => fail(m) },
         ("PUT", [id]) => {
             let patch: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(_) => return error(StatusCode::BAD_REQUEST, "ValidationError", "body is not JSON") };
+            let c = conn.lock().unwrap();
             match media::update(&c, tenant, id, &patch) {
                 Ok(Some(a)) => Json(json!({"data": media::to_json(tenant, &a), "meta": {}})).into_response(),
                 Ok(None) => not_found(),
                 Err(m) => error(StatusCode::BAD_REQUEST, "ValidationError", &m),
             }
         }
-        ("DELETE", [id]) => match media::remove(&c, tenant, id) {
-            Ok(Some(a)) => { let _ = std::fs::remove_file(dir.join(&a.file)); Json(json!({"data": null, "meta": {}})).into_response() }
+        ("DELETE", [id]) => match media::remove(&conn.lock().unwrap(), tenant, id) {
+            Ok(Some(a)) => {
+                // the image and its formats
+                let _ = std::fs::remove_file(dir.join(&a.file));
+                for f in media::format_files(&a) { let _ = std::fs::remove_file(dir.join(f)); }
+                Json(json!({"data": null, "meta": {}})).into_response()
+            }
             Ok(None) => not_found(),
             Err(m) => fail(m),
         },
