@@ -5,6 +5,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { workspaceEngine } from "@/lib/cms/governance";
+import { engineActsForControl } from "@/lib/controlEngines";
 import { BrokerError, controlSession, identity, setSessionCookies } from "@/lib/identity";
 
 export async function POST(req: Request) {
@@ -16,10 +17,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Name a workspace." }, { status: 400 });
   }
   if (tenantKey === session.tenantKey) return NextResponse.json({ ok: true, tenantKey });
-  // as at sign-in: a WordPress workspace cannot act for a person signed in this way until C4 step 9
+  // as at sign-in: a WordPress workspace only where WordPress checks webx-control's acting token itself (C4 step 9)
   const engine = await workspaceEngine(tenantKey);
   if (!engine) return NextResponse.json({ error: "No such workspace." }, { status: 404 });
-  if (engine !== "strapi") {
+  if (!engineActsForControl(engine)) {
     return NextResponse.json({ error: "This workspace cannot be opened with this sign-in yet.", reason: "control_engine_not_ready" }, { status: 409 });
   }
   try {

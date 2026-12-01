@@ -828,6 +828,49 @@ workspace is still `legacy`.** What was built, and where it differs from the lis
 - Switch: `WEBX_CONTROL_URL` and `WEBX_CONTROL_ENGINE_TOKEN` in the container; unset = today.
 - Proof: the same conformance cases against WordPress; `e2e/tests/wp-admin.spec.ts`. Rollback: unset.
 
+**Step 9 status, 2026-12-01: built and tested; off unless WordPress has `WEBX_CONTROL_URL` and `WEBX_CONTROL_ENGINE_TOKEN` and Studio
+`WEBX_WORDPRESS_CHECKS_ACTING=1`, and every workspace is still `legacy`.** What was built, and where it differs from the list:
+- `wordpress/mu-plugins/webx-identity.php`: webx-control's acting token checked as webx-control checks its own (EdDSA with libsodium,
+  the key its `kid` names in the published key set, the signature in its one canonical spelling, `iss`, `aud` "engine", the times with
+  30 seconds of leeway, every claim a verifier relies on; the key set kept five minutes, read again for a key id it has not seen at most
+  once a minute, kept a day while webx-control cannot be reached), believed only from a service account: the scheduler's login
+  (`WORDPRESS_SCHEDULER_USERNAME`) and any login in `WEBX_SERVICE_ACCOUNTS` (logins, not e-mails: a person can change their own
+  e-mail in WordPress). Another account's token is ignored, as Strapi ignores it.
+- What the call may do is the token's person's, enforced by the plugin itself because the service account is an administrator:
+  their workspace (the `wtenant` term of the token's key) for reads, writes, uploads and the tag a write sets; their base role from
+  the catalogue (admin and editor everything; author creates, changes and deletes only their own, publishes nothing; viewer reads
+  only; a super admin everything in that workspace; an unknown role nothing); their custom role, read from webx-control's copy
+  (`GET /engine/tenants/<key>/custom-roles`, kept 15 seconds), with the same fail-closed rule as Strapi's for a role that no longer
+  exists. "Own" is `_webx_owner` (the person's webx-control id, stamped on what is made for them) or the author where they have a
+  WordPress account of the same e-mail; a post made for such a person is written by that account. Nothing fails open: a token that
+  cannot be checked, a workspace WordPress does not have, or a custom role webx-control cannot be asked about is refused.
+- **Differs:** reads are narrowed too, for acting calls only (the public site's unauthenticated reads are untouched): a list is the
+  workspace's, an author's list their own, and an entry or image of another workspace is refused by id. An acting call reaches the
+  governed post types' collection and item routes and the media routes, and beside them only the reads Studio needs (the `wtenant`
+  terms, the type and taxonomy lists); everything else, the user list and an entry's revisions included, is refused.
+  `custom-role-enforcement.php` stands aside for an acting call (the plugin has held it already) and is unchanged for everyone else.
+- Studio: `lib/controlEngines.ts` says which engines can act for a person signed in through webx-control. A WordPress workspace can be
+  signed in to and moved to that way only with `WEBX_WORDPRESS_CHECKS_ACTING=1`; its calls then carry the WordPress service account's
+  application password and the token in `X-WebX-Acting`, and none at all without a token (WordPress could not tell who is acting, and
+  the call would be the scheduler's). The workspace's own types (`WP_SCOPED`) are what such a session reaches, its role is
+  WordPress's to apply (an author writes, a viewer is offered), the person's engine account is looked up in WordPress, and step 7's
+  mirror makes no Strapi account for a WordPress workspace's people (an application password of their own, for "both", is an
+  operator's to make: WordPress makes those itself).
+- Proof: in CI against a real WordPress, `tests/conformance/wordpress-acting.conformance.test.ts` with a stand-in webx-control and its
+  own key: an editor's writes are their workspace's and another workspace neither lists, reads, changes, deletes nor moves them;
+  forged, expired, not-yet-valid, Studio-audience, other-issuer, session-less, workspace-less and malformed tokens refused, and a
+  workspace WordPress does not have; a viewer reads and changes nothing and uploads nothing; an author changes only their own, reads
+  only their own drafts and publishes nothing; a custom role narrows and an unknown one allows nothing; an image uploaded for someone
+  is stamped with their workspace and nobody else's changes it; the user list, settings, a new workspace term and revisions refused;
+  another account's token ignored. Studio: `tests/identity.test.ts` (the credential and token for a WordPress workspace, no credential
+  without a token, the role left to WordPress) and `tests/identity-flow.test.ts` on the real webx-control (a WordPress workspace signed
+  in to and moved to once the switch is on, refused before). `e2e/tests/wp-admin.spec.ts` is unchanged: it drives wp-admin, which
+  acting calls do not use.
+- **Not done, and why:** a service account's credential without a token is still the scheduler's own, unscoped (step 10). A service
+  account's call outside REST (wp-admin, XML-RPC, which `hardening.php` turns off) is not an acting call.
+- **Cutover:** with this step a WordPress workspace may go to `both` and then `control` (the gates below), with the two variables in
+  the WordPress container and `WEBX_WORDPRESS_CHECKS_ACTING=1` on Studio.
+
 **Step 10 - per-tenant service credentials.**
 - Control table `engine_credentials` (workspace, kind, secret encrypted, rotated) with `GET /internal/engines/<key>/credential`
   (audited, rate-limited) and a rotation tool. Strapi: one service admin per workspace in that workspace's roster. WordPress:

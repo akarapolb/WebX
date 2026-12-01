@@ -377,6 +377,9 @@ jobs:
         env:
           STRAPI_INTERNAL_SECRET: ci-internal-secret
           WP_DEV_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
+          # C4 step 9: WordPress checks webx-control's acting token; the stand-in the acting conformance test starts on the host
+          WEBX_CONTROL_URL: http://host.docker.internal:1499
+          WEBX_CONTROL_ENGINE_TOKEN: ci-mock-engine-token
         run: $WP_COMPOSE up -d --build
       - uses: actions/setup-node@v4
         with:
@@ -444,6 +447,19 @@ jobs:
           CONFORMANCE_WP_OTHER_USER: royalsociety-editor
           CONFORMANCE_WP_OTHER_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ROYALSOCIETY }}
         run: node --import ./tests/setup/register.mjs --import tsx --test tests/conformance/wordpress.conformance.test.ts
+      # C4 step 9: a service account's call for someone is held to the person webx-control's signed token names
+      # (wordpress/mu-plugins/webx-identity.php), against a stand-in webx-control on port 1499
+      - name: WordPress believes who is acting only from webx-control's signed token
+        working-directory: webx-studio
+        env:
+          CONFORMANCE_WP_URL: http://localhost:8081/wp-json
+          CONFORMANCE_WP_SERVICE_USER: wpadmin
+          CONFORMANCE_WP_SERVICE_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ADMIN }}
+          CONFORMANCE_WP_MAIN_USER: orst-editor
+          CONFORMANCE_WP_MAIN_APP_PASSWORD: ${{ env.WP_APP_PASSWORD_ORST }}
+          CONFORMANCE_CONTROL_PORT: "1499"
+          CONFORMANCE_ENGINE_TOKEN: ci-mock-engine-token
+        run: node --import ./tests/setup/register.mjs --import tsx --test tests/conformance/wordpress-acting.conformance.test.ts
       # complaints, applications and contact messages, and the files sent with them, are not public
       # (wordpress/mu-plugins/public-forms-privacy.php); a file stored the old way is protected
       - name: Form submissions and their files are private

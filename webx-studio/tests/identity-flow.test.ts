@@ -232,13 +232,32 @@ describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false
     assert.equal(await lib.id.sessionFromToken(old), null, "a token from before the move (R12)");
   });
 
-  it("a WordPress workspace is not opened this way (C4 step 9), whatever webx-control allows", async () => {
+  it("a WordPress workspace is not opened this way, whatever webx-control allows, until WordPress checks the acting token (C4 step 9)", async () => {
     const r = await call(jar, "POST", "/api/auth/switch", lib.sw.POST, { tenantKey: "orst" });
     assert.equal(r.res.status, 409);
     const fresh = new Jar();
     idp.setNext("ann@dga.local");
     const start = await call(fresh, "GET", "/api/auth/sso/login?tenant=orst", lib.login.GET);
     assert.match(start.location ?? "", /error=control_engine_not_ready/);
+  });
+
+  it("where the operator says WordPress checks the acting token, a WordPress workspace is signed in to and moved to like any other", async () => {
+    process.env.WEBX_WORDPRESS_CHECKS_ACTING = "1";
+    try {
+      const wp = new Jar();
+      const r = await signIn(wp, "orst", "ann@dga.local");
+      assert.equal(r.location, `${STUDIO}/content`);
+      const s = await lib.id.sessionFromToken(wp.get("webx_cs")!.value);
+      assert.equal(s?.tenantKey, "orst");
+      assert.equal(s?.role, "editor");
+      const moved = await call(wp, "POST", "/api/auth/switch", lib.sw.POST, { tenantKey: "dga" });
+      assert.equal(moved.res.status, 200);
+      const back = await call(wp, "POST", "/api/auth/switch", lib.sw.POST, { tenantKey: "orst" });
+      assert.equal(back.res.status, 200);
+      assert.equal((await lib.id.sessionFromToken(wp.get("webx_cs")!.value))?.tenantKey, "orst");
+    } finally {
+      delete process.env.WEBX_WORDPRESS_CHECKS_ACTING;
+    }
   });
 
   it("refusals come back to the sign-in page with webx-control's reason", async () => {

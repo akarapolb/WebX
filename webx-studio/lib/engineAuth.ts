@@ -12,7 +12,8 @@
 import "server-only";
 import { actingSession, serviceTokenOverride, sessionToken } from "./strapi";
 import { controlSession, hasControlCookie, identity, type ControlSession } from "./identity";
-import { schedulerStrapiToken } from "./serviceCredentials";
+import { schedulerStrapiToken, schedulerWpToken } from "./serviceCredentials";
+import { wordpressChecksActing } from "./controlEngines";
 
 /** The engines these credentials are for. */
 export type EngineKind = "strapi" | "wordpress";
@@ -43,25 +44,32 @@ export type EngineAuth = {
  * C4 step 6: for a person signed in through webx-control, Studio holds no engine credential of theirs. Their calls carry the
  * scheduler's service credential and name them as the one acting, as a background job's do: Strapi believes that only from
  * the scheduler account, and only for a person on the workspace's roster with an active account of their own
- * (strapi-cms/src/index.ts, actingIdentity), then scopes and polices the call as that person. WordPress cannot do that yet
- * (C4 step 9), so such a person gets no WordPress credential; nor does a session that may only set up a second factor. */
+ * (strapi-cms/src/index.ts, actingIdentity), then scopes and polices the call as that person. WordPress does the same from
+ * C4 step 9, on webx-control's signed token alone (wordpress/mu-plugins/webx-identity.php). A session that may only set up a
+ * second factor gets no credential. */
 export async function engineAuth(engine: EngineKind = "strapi"): Promise<EngineAuth | null> {
   // a credential put in place with withServiceToken (bookkeeping, the release scheduler, a background job) keeps winning
   if (serviceTokenOverride()) return legacyEngineAuth();
   const cs = await controlSession();
-  if (cs) return engine === "strapi" ? controlEngineAuth(cs) : null;
+  if (cs) return controlEngineAuth(cs, engine);
   // a webx-control cookie whose session is not good is never an engine session (fail closed)
   if (await hasControlCookie()) return null;
   return legacyEngineAuth();
 }
 
 /** The credential for a session made by webx-control that the caller has already resolved: the scheduler's, naming the person and
- * the session's workspace. None for a session that may only set up a second factor. */
-export async function controlEngineAuth(cs: ControlSession): Promise<EngineAuth | null> {
+ * the session's workspace. None for a session that may only set up a second factor.
+ *
+ * WordPress (C4 step 9) only where the operator says it checks webx-control's token (WEBX_WORDPRESS_CHECKS_ACTING), and only with
+ * a token: WordPress knows who is acting from nothing else, so a call without one would be the scheduler's own, for every
+ * workspace. Strapi refuses a missing token itself, in a workspace that signs in through webx-control (step 8). */
+export async function controlEngineAuth(cs: ControlSession, engine: EngineKind = "strapi"): Promise<EngineAuth | null> {
   if (cs.scope !== "full") return null;
-  const credential = await schedulerStrapiToken();
+  if (engine === "wordpress" && !wordpressChecksActing()) return null;
+  const credential = engine === "wordpress" ? await schedulerWpToken() : await schedulerStrapiToken();
   if (!credential) return null;
   const token = await actingToken(`s:${cs.sid}:${cs.tenantKey}`, { sessionId: cs.sid, tenantKey: cs.tenantKey });
+  if (engine === "wordpress" && !token) return null;
   return { credential, acting: { email: cs.email, tenantKey: cs.tenantKey, ...(token ? { token } : {}) } };
 }
 
@@ -102,11 +110,14 @@ async function actingToken(key: string, body: Record<string, string>): Promise<s
   }
 }
 
-/** The request headers that carry `auth` on a call to `engine`: the credential in that engine's scheme and, for Strapi,
- * who the call is made for (strapi-cms believes these two headers only from the scheduler account,
- * strapi-cms/src/index.ts). WordPress gets no acting headers: it has no way to act for someone yet (step 9). */
+/** The request headers that carry `auth` on a call to `engine`: the credential in that engine's scheme and who the call is made
+ * for. Strapi believes the acting headers only from a service account (strapi-cms/src/index.ts); WordPress believes only
+ * webx-control's signed token, and only from a service account (C4 step 9, wordpress/mu-plugins/webx-identity.php), so it gets
+ * that alone. */
 export function engineAuthHeaders(engine: EngineKind, auth: EngineAuth): Record<string, string> {
-  if (engine === "wordpress") return { Authorization: "Basic " + auth.credential };
+  if (engine === "wordpress") {
+    return { Authorization: "Basic " + auth.credential, ...(auth.acting?.token ? { "X-WebX-Acting": auth.acting.token } : {}) };
+  }
   // the signed token where there is one (C4 step 8), and the old headers beside it, for a Strapi from before step 8 (which knows
   // only them) and for a workspace still on the old way (where Strapi believes them)
   const acting: Record<string, string> = auth.acting

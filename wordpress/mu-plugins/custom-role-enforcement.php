@@ -35,6 +35,12 @@
 // layer, which already fails open the same way (see getCustomRoles() in
 // strapi-cms's own resolver).
 //
+// C4 step 9: a service account's call for someone signed in through
+// webx-control (X-WebX-Acting) is not looked up here at all: webx-identity.php
+// checks webx-control's signed token and holds the call to the person it names
+// (workspace, base role, custom role from webx-control's copy), and nothing
+// there fails open. This file keeps doing what it did for everyone else.
+//
 // Deployment note: adding/changing this file needs a manual step on an
 // EXISTING deployment beyond an image rebuild — see DEPLOY.md's WordPress
 // engine checklist item and the comment on the Dockerfile's COPY line.
@@ -292,6 +298,10 @@ function webx_crp_submitted_tenant_key(WP_REST_Request $request): ?string
 // when true — the actual reliable interception point in this WP version.
 add_filter('rest_request_before_callbacks', function ($response, $handler, WP_REST_Request $request) {
     if (is_wp_error($response)) return $response; // an earlier check already rejected this — don't override it
+    // C4 step 9: a service account acting for someone on webx-control's token has been held to that person already, by
+    // webx-identity.php (priority 5), which refuses whatever does not pass: their workspace, role and custom role are the token's,
+    // not what Strapi's roster says about the service account
+    if (function_exists('webx_id_acting') && webx_id_acting() !== null) return $response;
 
     // Reads are never enforced anywhere in this system ("view" is stored on
     // a custom role but deliberately not server-enforced yet) — skip the

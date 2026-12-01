@@ -67,6 +67,7 @@ import { generateSecret, otpauthUri, verifyTOTP, generateRecoveryCodes, hashReco
 import { beginMfaEnrollment } from "./mfaEnrollment";
 import { keycloakAdminToken, listEnabledKeycloakEmails, realmFromIssuerUrl } from "../keycloakAdmin";
 import { dialectOf } from "../blockDialect";
+import { engineActsForControl, engineChecksRole } from "../controlEngines";
 
 // trueOwnerOf()/tenantGuard() below are the dedicated cross-tenant write
 // guard for every SCOPED update/delete/publish reaching Strapi through a
@@ -102,14 +103,14 @@ function adminAuthHeaders(token: string, extra?: Record<string, string>): Record
 // deliberately-always-Strapi concern (see strapiBookkeeping) — unaffected by
 // this session's own engine.
 async function activeAdapter(): Promise<CmsAdapter> {
-  // C4 step 6: a person signed in through webx-control works in the workspace their session names, on its engine. Only a
-  // Strapi workspace can act for them yet (WordPress verifies who is acting from step 9), so any other is refused here too.
+  // C4 step 6: a person signed in through webx-control works in the workspace their session names, on its engine: Strapi, or
+  // WordPress where it checks webx-control's acting token itself (step 9, lib/controlEngines.ts). Any other is refused here too.
   if (!actingSession()) {
     const cs = await controlSessionOrRefuse();
     if (cs) {
       const engine = await workspaceEngine(cs.tenantKey);
-      if (engine !== "strapi") throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
-      return strapiAdapter;
+      if (!engineActsForControl(engine)) throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
+      return engine === "wordpress" ? wordpressAdapter : strapiAdapter;
     }
   }
   return (await sessionEngine()) === "wordpress" ? wordpressAdapter : strapiAdapter;
@@ -2043,8 +2044,14 @@ async function mayBeSwitched(tenantKey: string): Promise<boolean> {
  * nothing else. */
 async function assertControlReachable(uid: string): Promise<void> {
   if (actingSession()) return;
-  if (!(await controlSessionOrRefuse())) return;
-  if (SCOPED.has(uid) || BOOKKEEPING_UIDS.has(uid)) return;
+  const cs = await controlSessionOrRefuse();
+  if (!cs) return;
+  // a WordPress workspace's own types (C4 step 9): WordPress holds the call to the person for those (webx-identity.php); a workspace
+  // whose engine cannot act for them is refused as a whole, as activeAdapter refuses it
+  const engine = await workspaceEngine(cs.tenantKey);
+  if (!engineActsForControl(engine)) throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
+  const scoped = engine === "wordpress" ? WP_SCOPED : SCOPED;
+  if (scoped.has(uid) || BOOKKEEPING_UIDS.has(uid)) return;
   throw new CmsError("This content type is not available with this sign-in.", 403);
 }
 
@@ -2059,8 +2066,9 @@ export async function assertControlContentWrite(uid: string | null, what: string
   if (uid && !CONTENT_LIKE_BOOKKEEPING.has(uid) && (BOOKKEEPING_UIDS.has(uid) || heldByControl(uid))) return;
   // C4 step 8: where Strapi checks webx-control's acting token itself (WEBX_ENGINE_CHECKS_ACTING), it applies the person's base
   // role there (an author writes only their own entries and does not publish, a viewer nothing): an author may write, and the
-  // Strapi account's own role no longer matters. Until then, only an admin or editor whose Strapi account is an Editor or Super Admin
-  const checked = engineChecksActing();
+  // Strapi account's own role no longer matters. Until then, only an admin or editor whose Strapi account is an Editor or Super Admin.
+  // A WordPress workspace is opened this way only where WordPress checks the token, and it applies the role there (step 9)
+  const checked = engineChecksRole(await workspaceEngine(cs.tenantKey));
   const user = checked ? null : await currentUser();
   const controlMay = cs.scope === "full" && (cs.superAdmin || cs.role === "admin" || cs.role === "editor" || (checked && cs.role === "author"));
   const strapiMay = checked || Boolean(user?.roles.some((r) => r === "Editor" || r === "Super Admin"));
@@ -2119,17 +2127,12 @@ function forgetIfOwn(cs: ControlSession, email: string): void {
   if (email.toLowerCase() === cs.email.toLowerCase()) identityWiring()?.status.forget(cs.sid);
 }
 
-/** Whether the engines check webx-control's acting tokens themselves (C4 step 8: strapi-cms with WEBX_CONTROL_URL and
- * WEBX_CONTROL_ENGINE_TOKEN): Studio's own guards for sessions made by webx-control can then leave the person's role to them. Said by
- * the operator, as WEBX_ENGINE_CHECKS_ACTING=1 on Studio, since Studio cannot see Strapi's settings; read each time. */
-function engineChecksActing(): boolean {
-  return process.env.WEBX_ENGINE_CHECKS_ACTING === "1";
-}
-
-/** The roles Studio gives in such a workspace: webx-control's catalogue (roles.rs). `viewer` only where Strapi checks the acting
- * token (step 8): a viewer has no Strapi account, which the old headers need. A custom role sits on `editor`, as it sat on Strapi's
- * Editor before. */
-const controlRoles = () => (engineChecksActing() ? ["admin", "editor", "author", "viewer"] : ["admin", "editor", "author"]);
+/** The roles Studio gives in a workspace on `engine` that signs in through webx-control: webx-control's catalogue (roles.rs).
+ * `viewer` only where the engine checks the acting token itself (Strapi from step 8 with WEBX_ENGINE_CHECKS_ACTING, WordPress from
+ * step 9, lib/controlEngines.ts): a viewer has no Strapi account, which Strapi's old headers need. A custom role sits on `editor`, as
+ * it sat on Strapi's Editor before. */
+const controlRoles = (engine: string | null | undefined) =>
+  (engineChecksRole(engine || "strapi") ? ["admin", "editor", "author", "viewer"] : ["admin", "editor", "author"]);
 /** The role a person new to Strapi gets there: what "both"'s password sign-in and Strapi's acting backstop go by until step 8. */
 const STRAPI_ROLE_FOR: Record<string, string> = { admin: "Editor", editor: "Editor", author: "Author" };
 
@@ -2155,8 +2158,10 @@ async function assertCustomRoleOf(tenantKey: string, roleKey: string | null | un
 async function mirrorMemberIn(target: Tenant, mode: "both" | "control", p: { email: string; firstname: string; lastname: string; role: string; customRole: string | null }): Promise<string | null> {
   const email = p.email.toLowerCase();
   let password: string | null = null;
-  // a role Strapi has no equivalent of (a viewer, from webx-control's copy) gets no account made: it could do nothing there until step 8
-  const want = STRAPI_ROLE_FOR[p.role];
+  // a role Strapi has no equivalent of (a viewer, from webx-control's copy) gets no account made: it could do nothing there until step 8.
+  // Nor does anyone in a WordPress workspace (C4 step 9): WordPress acts for them on webx-control's token, and an account of their own
+  // there (for "both"'s application-password sign-in) is an operator's to make, since WordPress makes application passwords itself
+  const want = (target.engine || "strapi") === "strapi" ? STRAPI_ROLE_FOR[p.role] : undefined;
   if (want && !(await withEngineAdapter("strapi", (a) => a.auth.findUserByEmail(email)))) {
     const role = (await withEngineAdapter("strapi", (a) => a.auth.listRoles())).find((r) => r.name.toLowerCase() === want.toLowerCase());
     if (!role) throw new CmsError(`Strapi has no ${want} role to give this person`, 500);
@@ -2193,7 +2198,7 @@ async function addControlMember(target: Tenant, mode: "both" | "control", input:
     customRole = role.slice("custom:".length);
     role = "editor";
   }
-  if (!controlRoles().includes(role)) throw new CmsError(`The role must be one of ${controlRoles().join(", ")}, or a custom role.`, 400);
+  if (!controlRoles(target.engine).includes(role)) throw new CmsError(`The role must be one of ${controlRoles(target.engine).join(", ")}, or a custom role.`, 400);
   await assertCustomRoleOf(target.key, customRole);
   const members = await viaBroker((b) => b.members(target.key));
   const already = members.some((m) => m.email === email);
@@ -2203,7 +2208,7 @@ async function addControlMember(target: Tenant, mode: "both" | "control", input:
   // C4 step 7 review: an engine account that is not already this workspace's (a Super Admin, the scheduler, someone on another
   // workspace's roster) is an operator's to add. Strapi gives an e-mail one workspace, so putting it on this roster moves it here:
   // the scheduler or an operator would be narrowed to this workspace, another workspace's member taken from it
-  const account = await withEngineAdapter("strapi", (a) => a.auth.findUserByEmail(email));
+  const account = await withEngineAdapter(target.engine === "wordpress" ? "wordpress" : "strapi", (a) => a.auth.findUserByEmail(email));
   const onThisRoster = (target.adminEmails || []).some((e) => e.toLowerCase() === email);
   if (account && !already && (account.roles.some(isEngineSuperRole) || !onThisRoster)) {
     throw new CmsError("This person already has an account that is not only this workspace's: an operator adds them.", 409);
@@ -2287,13 +2292,16 @@ export async function assertControlJobLevel(level: AgentLevel): Promise<void> {
 
 const engineAccounts = new Map<string, { at: number; account: AdminUser | null }>();
 async function controlUser(cs: ControlSession): Promise<CurrentUser> {
-  let hit = engineAccounts.get(cs.email);
+  // their account in the engine of the session's workspace (a WordPress workspace's from C4 step 9)
+  const engine = (await workspaceEngine(cs.tenantKey)) === "wordpress" ? "wordpress" : "strapi";
+  const cacheKey = `${engine}:${cs.email}`;
+  let hit = engineAccounts.get(cacheKey);
   if (!hit || Date.now() - hit.at > 30_000) {
     let account: AdminUser | null = null;
-    try { account = await withEngineAdapter("strapi", (a) => a.auth.findUserByEmail(cs.email)); } catch { account = null; }
+    try { account = await withEngineAdapter(engine, (a) => a.auth.findUserByEmail(cs.email)); } catch { account = null; }
     hit = { at: Date.now(), account };
     if (engineAccounts.size > 5000) engineAccounts.clear();
-    engineAccounts.set(cs.email, hit);
+    engineAccounts.set(cacheKey, hit);
   }
   const account = hit.account && hit.account.isActive !== false ? hit.account : null;
   return {
@@ -3457,7 +3465,7 @@ export const governed = {
       const target = await resolveTenantByKey(tenantKey);
       if (!target) throw new CmsError("Unknown workspace", 404);
       // C4 step 7: a workspace whose people webx-control keeps gives webx-control's roles
-      if (await switchedMode(tenantKey)) return controlRoles().map((r) => ({ id: r, name: r[0].toUpperCase() + r.slice(1) }));
+      if (await switchedMode(tenantKey)) return controlRoles(target.engine).map((r) => ({ id: r, name: r[0].toUpperCase() + r.slice(1) }));
       const roles = await withEngineAdapter(target.engine || "strapi", (a) => a.auth.listRoles());
       // a workspace's own administrator cannot hand out the engine's Super Admin role, which belongs to no workspace (found in step 7)
       return eff ? roles.filter((r) => !isEngineSuperRole(r.name)) : roles;
@@ -3547,7 +3555,7 @@ export const governed = {
       if (!mode) throw new CmsError("Roles are changed here once the workspace signs in through webx-control; until then remove the person and add them again.", 409);
       const cs = await managerOf(tenantKey, "change roles");
       const role = String(input.role || "");
-      if (!controlRoles().includes(role)) throw new CmsError(`The role must be one of ${controlRoles().join(", ")}.`, 400);
+      if (!controlRoles(target.engine).includes(role)) throw new CmsError(`The role must be one of ${controlRoles(target.engine).join(", ")}.`, 400);
       const customRole = input.customRole || null;
       await assertCustomRoleOf(tenantKey, customRole);
       // a member's role: adding someone goes through create, with its seat limit and checks (C4 step 7 review)

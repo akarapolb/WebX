@@ -10,6 +10,7 @@ import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { workspaceEngine } from "./cms/governance";
+import { engineActsForControl } from "./controlEngines";
 import { exchangeCode } from "./oidc";
 import { SSO_PENDING_COOKIE } from "./config";
 import {
@@ -52,7 +53,7 @@ export async function finishControlSignIn(req: NextRequest, jar: Jar, pending: P
   let ws;
   try { ws = await w.broker.workspace(pending.tenantKey); } catch { return back("sso_unavailable"); }
   if (!ws || ws.mode === "legacy" || !ws.issuer || !ws.clientId) return back("sso_disabled");
-  if ((await workspaceEngine(pending.tenantKey)) !== "strapi") return back("control_engine_not_ready");
+  if (!engineActsForControl(await workspaceEngine(pending.tenantKey))) return back("control_engine_not_ready");
 
   let said: { email: string; emailVerified: boolean; sub: string; issuer: string; amr: string[] };
   try {

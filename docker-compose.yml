@@ -315,6 +315,13 @@ services:
       # Compose's implicit default bridge already resolves service names).
       STRAPI_INTERNAL_URL: http://strapi:1337
       WEBX_INTERNAL_SECRET: ${STRAPI_INTERNAL_SECRET:?set STRAPI_INTERNAL_SECRET}
+      # C4 step 9 (mu-plugins/webx-identity.php): WordPress checks webx-control's signed acting token on a service account's calls
+      # for someone. Unset (the default), a token is refused and nothing else changes; set both, then Studio's
+      # WEBX_WORDPRESS_CHECKS_ACTING=1. The service accounts: the scheduler's login, and any in WEBX_SERVICE_ACCOUNTS (logins).
+      WEBX_CONTROL_URL: ${WEBX_WP_CONTROL_URL:-}
+      WEBX_CONTROL_ENGINE_TOKEN: ${WEBX_WP_CONTROL_ENGINE_TOKEN:-}
+      WORDPRESS_SCHEDULER_USERNAME: ${WORDPRESS_SCHEDULER_USERNAME:-}
+      WEBX_SERVICE_ACCOUNTS: ${WEBX_WP_SERVICE_ACCOUNTS:-}
     volumes:
       - wp-content-data:/var/www/html
     ports:

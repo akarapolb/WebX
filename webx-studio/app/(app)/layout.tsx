@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { sessionEngine, strapiMe, strapiGet } from "@/lib/strapi";
 import { engineAuth } from "@/lib/engineAuth";
 import { wordpressMe } from "@/lib/wordpress";
-import { resolveMyTenant, mfaEnforcementStatus, controlWorkspaces } from "@/lib/cms/governance";
+import { resolveMyTenant, mfaEnforcementStatus, controlWorkspaces, workspaceEngine } from "@/lib/cms/governance";
 import { controlSession, hasControlCookie } from "@/lib/identity";
 import Shell from "@/components/Shell";
 import SessionKeeper from "@/components/SessionKeeper";
@@ -26,8 +26,10 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     // deadline the reminder comes from webx-control's own answer; if it cannot be asked, the scope alone decides.
     const fallback = cs.scope === "enroll" ? { required: true, enrolled: false, deadline: null, overdue: true } : null;
     const mfa = await mfaEnforcementStatus().catch(() => fallback);
+    // the workspace's own engine: a WordPress workspace is opened this way where WordPress checks the acting token (C4 step 9)
+    const engine = (await workspaceEngine(cs.tenantKey).catch(() => null)) === "wordpress" ? "wordpress" : "strapi";
     return (
-      <TenantProvider tenants={tenants} engine="strapi" activeKey={cs.tenantKey} switchVia="control">
+      <TenantProvider tenants={tenants} engine={engine} activeKey={cs.tenantKey} switchVia="control">
         <AgentProvider>
           <SessionKeeper />
           <Shell user={user} connected mfaEnforcement={mfa}>{children}</Shell>

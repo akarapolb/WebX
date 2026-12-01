@@ -55,6 +55,14 @@ services:
       # two separate local env files in dev, unlike docker-compose.yml's
       # single shared .env.
       WEBX_INTERNAL_SECRET: ${STRAPI_INTERNAL_SECRET:-dev-internal-secret}
+      # C4 step 9 (mu-plugins/webx-identity.php): WordPress checks webx-control's signed acting token on a service account's calls
+      # for someone. Unset (the default), a token is refused and nothing else changes. CI's conformance-wordpress job points it at
+      # a stand-in webx-control on the host. The service accounts: wpadmin (the scheduler bootstrap.sh makes, as in the wp-cli
+      # service below) and any logins in WEBX_SERVICE_ACCOUNTS.
+      WEBX_CONTROL_URL: ${WEBX_CONTROL_URL:-}
+      WEBX_CONTROL_ENGINE_TOKEN: ${WEBX_CONTROL_ENGINE_TOKEN:-}
+      WORDPRESS_SCHEDULER_USERNAME: wpadmin
+      WEBX_SERVICE_ACCOUNTS: ${WEBX_SERVICE_ACCOUNTS:-}
       # mu-plugins/webx-blocks-sync.php's own outbound call, once a native
       # Gutenberg save has synced page.acf.blocks — triggers the same
       # debounced public-site rebuild governance.ts's doPublish() already

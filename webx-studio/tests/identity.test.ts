@@ -11,6 +11,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 if (typeof (globalThis as any).AsyncLocalStorage !== "function") (globalThis as any).AsyncLocalStorage = AsyncLocalStorage;
 
 const STRAPI = "http://strapi.test";
+const WP = "http://wp.test/wp-json";
 const CONTROL = "http://control.test";
 const BROKER = "broker-credential-for-tests";
 
@@ -71,6 +72,11 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     }
     return jsonRes({ data: null, error: { status: 404, details: { reason: "not_found" } } }, 404);
   }
+  if (call.url.startsWith(WP)) {
+    if (call.url.startsWith(`${WP}/wp/v2/users/me`)) return jsonRes({ id: 1, email: "admin@webx.local", roles: ["administrator"] });
+    if (call.url.startsWith(`${WP}/wp/v2/wtenant`)) return jsonRes([{ id: 7, slug: "orst" }, { id: 8, slug: "royalsociety" }]);
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json", "X-WP-Total": "0", "X-WP-TotalPages": "0" } });
+  }
   if (call.url === `${STRAPI}/admin/login`) return jsonRes({ data: { token: "scheduler-token", user: { email: "scheduler@webx.local" } } });
   if (call.url.includes("api::tenant.tenant")) return jsonRes({ results: TENANTS, pagination: { total: TENANTS.length, pageCount: 1 } });
   if (call.url.startsWith(`${STRAPI}/admin/users?`)) {
@@ -105,6 +111,9 @@ before(async () => {
   process.env.STRAPI_INTERNAL_SECRET = "internal-secret";
   process.env.STRAPI_SCHEDULER_EMAIL = "scheduler@webx.local";
   process.env.STRAPI_SCHEDULER_PASSWORD = "scheduler-password";
+  process.env.WORDPRESS_URL = WP;
+  process.env.WORDPRESS_SCHEDULER_USERNAME = "wpadmin";
+  process.env.WORDPRESS_SCHEDULER_APP_PASSWORD = "wp-app-password";
   process.env.WEBX_CONTROL_IDENTITY = "both";
   process.env.WEBX_CONTROL_URL = CONTROL;
   process.env.WEBX_CONTROL_AUTH_TOKEN = BROKER;
@@ -435,10 +444,12 @@ describe("a request signed in through webx-control", () => {
     });
   });
 
-  it("a session in a WordPress workspace reaches no engine (C4 step 9)", async () => {
+  it("a session in a WordPress workspace reaches no engine until the operator says WordPress checks the acting token (C4 step 9)", async () => {
     live("S20", { tenantKey: "orst" });
     await inRequest(cookie(mint(claims({ sid: "S20", tid: "orst" }))), async () => {
       await assert.rejects(lib.gov.governed.list("api::article.article"), (e: any) => e.status === 409);
+      await assert.rejects(lib.gov.governed.list("wp:post"), (e: any) => e.status === 409);
+      assert.equal(await lib.auth.engineAuth("wordpress"), null);
     });
   });
 });
@@ -704,6 +715,53 @@ describe("the step 6 review: what a session made by webx-control may reach", () 
         assert.equal(minted, 1, "kept until shortly before it ends");
       });
     } finally {
+      extra = null;
+    }
+  });
+
+  // ---- C4 step 9: WordPress believes who is acting from webx-control's signed token alone
+  it("where WordPress checks the token, a session in a WordPress workspace reaches it on the service account, with the token only", async () => {
+    process.env.WEBX_WORDPRESS_CHECKS_ACTING = "1";
+    live("S64", { tenantKey: "orst", workspaces: [{ key: "orst", role: "editor" }] });
+    extra = (c) => {
+      if (c.url !== `${CONTROL}/internal/engine-token`) return null;
+      assert.deepEqual(JSON.parse(c.body || "{}"), { sessionId: "S64", tenantKey: "orst" });
+      return jsonRes({ data: { token: "wp-acting-token", expiresAt: now() + 60 } });
+    };
+    try {
+      await inRequest(cookie(mint(claims({ sid: "S64", tid: "orst" }))), async () => {
+        const auth = await lib.auth.engineAuth("wordpress");
+        assert.equal(auth?.credential, Buffer.from("wpadmin:wp-app-password").toString("base64"), "the WordPress service account's");
+        const h = lib.auth.engineAuthHeaders("wordpress", auth!);
+        assert.equal(h.Authorization, `Basic ${auth!.credential}`);
+        assert.equal(h["X-WebX-Acting"], "wp-acting-token");
+        assert.equal(h["X-WebX-Acting-Email"], undefined, "WordPress believes the signed token alone");
+        await lib.gov.governed.list("wp:post");
+        const sent = calls.find((c) => c.url.startsWith(`${WP}/wp/v2/posts`));
+        assert.ok(sent, "the list reached WordPress");
+        assert.equal(sent!.headers["X-WebX-Acting"], "wp-acting-token");
+        assert.equal(new URL(sent!.url).searchParams.get("wtenant"), "7", "and Studio still asks for the workspace's own");
+        // a Strapi type is not this workspace's
+        await assert.rejects(lib.gov.governed.list("api::article.article"), (e: any) => e.status === 403);
+      });
+      // without a token WordPress could not tell who is acting, and the call would be the scheduler's: no credential at all
+      live("S65", { tenantKey: "orst" });
+      extra = (c) => (c.url === `${CONTROL}/internal/engine-token` ? jsonRes({ error: "down" }, 503) : null);
+      await inRequest(cookie(mint(claims({ sid: "S65", tid: "orst" }))), async () => {
+        assert.equal(await lib.auth.engineAuth("wordpress"), null);
+        await assert.rejects(lib.gov.governed.list("wp:post"), (e: any) => e.status === 401);
+      });
+      // and the role is WordPress's to apply then: an author may write, a viewer may not (as for Strapi with step 8)
+      live("S66", { tenantKey: "orst", role: "author" });
+      await inRequest(cookie(mint(claims({ sid: "S66", tid: "orst", role: "author" }))), async () => {
+        await assert.doesNotReject(lib.gov.assertControlContentWrite("wp:post", "create content"));
+      });
+      live("S67", { tenantKey: "orst", role: "viewer" });
+      await inRequest(cookie(mint(claims({ sid: "S67", tid: "orst", role: "viewer" }))), async () => {
+        await assert.rejects(lib.gov.assertControlContentWrite("wp:post", "create content"), (e: any) => e.status === 403);
+      });
+    } finally {
+      delete process.env.WEBX_WORDPRESS_CHECKS_ACTING;
       extra = null;
     }
   });

@@ -4,6 +4,7 @@ import { resolveSsoRuntimeConfig, workspaceEngine } from "@/lib/cms/governance";
 import { buildAuthorizationRequest } from "@/lib/oidc";
 import { identity } from "@/lib/identity";
 import { controlCallbackUrl } from "@/lib/controlSignIn";
+import { engineActsForControl } from "@/lib/controlEngines";
 import { SSO_PENDING_COOKIE, SSO_PENDING_TTL } from "@/lib/config";
 
 const back = (req: NextRequest, tenantKey: string, error: string) =>
@@ -29,10 +30,11 @@ export async function GET(req: NextRequest) {
       return back(req, tenantKey, "sso_unavailable");
     }
     if (ws && ws.mode !== "legacy") {
-      // A WordPress workspace has no way yet to act for a person signed in here (C4 step 9), so none signs in this way.
+      // A WordPress workspace signs in this way only where WordPress checks webx-control's acting token itself (C4 step 9,
+      // lib/controlEngines.ts): without that it could not act for the person, only for the scheduler.
       const engine = await workspaceEngine(tenantKey);
       if (!engine) return back(req, tenantKey, "unknown_workspace");
-      if (engine !== "strapi") return back(req, tenantKey, "control_engine_not_ready");
+      if (!engineActsForControl(engine)) return back(req, tenantKey, "control_engine_not_ready");
       if (!ws.issuer || !ws.clientId) return back(req, tenantKey, "sso_disabled");
       let built: { url: string; codeVerifier: string; state: string; nonce?: string };
       try {
