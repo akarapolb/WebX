@@ -1,6 +1,6 @@
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { createHmac } from "node:crypto";
-import { WEBX_STUDIO, DGA_EDITOR_EMAIL } from "./_helpers";
+import { WEBX_STUDIO, DGA_EDITOR_EMAIL, STRAPI_URL, STRAPI_SCHEDULER_EMAIL, STRAPI_SCHEDULER_PASSWORD } from "./_helpers";
 
 // C4 step 7 (docs/c4-identity-plan.md), in a real browser against the real stack: dga signs in through webx-control ("both"), so
 // webx-control keeps its people, roles and MFA requirement, and Studio's Users and Security screens work there; Strapi is kept in
@@ -24,6 +24,19 @@ const control = async (method: string, path: string, token: string, body?: unkno
   return { status: r.status, json: (await r.json().catch(() => null)) as any };
 };
 
+/** dga's plan, set in Strapi as its scheduler: the seed gives dga none ("free", one seat), and webx-control's members are counted */
+async function dgaPlan(plan?: string): Promise<string | undefined> {
+  const login = await fetch(`${STRAPI_URL}/admin/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: STRAPI_SCHEDULER_EMAIL, password: STRAPI_SCHEDULER_PASSWORD }) });
+  const auth = { authorization: "Bearer " + ((await login.json()) as any).data.token, "content-type": "application/json" };
+  const rows = ((await (await fetch(`${STRAPI_URL}/content-manager/collection-types/api::tenant.tenant?pageSize=200`, { headers: auth })).json()) as any).results ?? [];
+  const dga = rows.find((t: any) => t.key === "dga");
+  if (plan !== undefined) {
+    const r = await fetch(`${STRAPI_URL}/content-manager/collection-types/api::tenant.tenant/${dga.documentId}`, { method: "PUT", headers: auth, body: JSON.stringify({ plan }) });
+    expect(r.ok, `dga's plan: ${r.status}`).toBeTruthy();
+  }
+  return dga.plan ?? undefined;
+}
+
 /** RFC 6238, as an authenticator app computes it from the key the Security screen shows (base32). */
 function totp(secret: string, at = Date.now()): string {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -38,12 +51,13 @@ function totp(secret: string, at = Date.now()): string {
 }
 
 test.describe.serial("A workspace whose people webx-control keeps", () => {
-  test.skip(!CONTROL || !ADMIN || !BROKER, "AUDIT_CONTROL_URL, AUDIT_CONTROL_ADMIN_TOKEN and IDENTITY_BROKER_TOKEN required");
+  test.skip(!CONTROL || !ADMIN || !BROKER || !STRAPI_SCHEDULER_PASSWORD, "AUDIT_CONTROL_URL, AUDIT_CONTROL_ADMIN_TOKEN, IDENTITY_BROKER_TOKEN and STRAPI_SCHEDULER_PASSWORD required");
 
   let idp: { issuer: string; clientId: string; clientSecret: string; setNext(e: string): void; stop(): Promise<void> };
   let admin: BrowserContext;
   let page: Page;
   let tempPassword = "";
+  let originalPlan: string | undefined;
 
   const inPage = (p: Page, path: string, init?: { method?: string; body?: unknown }) =>
     p.evaluate(async ([path, init]) => {
@@ -64,6 +78,8 @@ test.describe.serial("A workspace whose people webx-control keeps", () => {
   }
 
   test.beforeAll(async ({ browser }) => {
+    originalPlan = await dgaPlan();
+    await dgaPlan("pro");
     const { startMockOidc } = await import("../support/mock-oidc.mjs");
     idp = await startMockOidc({ port: MOCK_OIDC_PORT, users: [{ email: DGA_EDITOR_EMAIL }, { email: READER }] });
     const ws = await control("PUT", "/admin/tenants/dga/identity", ADMIN, { mode: "both", issuer: idp.issuer, clientId: idp.clientId, clientSecret: idp.clientSecret });
@@ -81,6 +97,7 @@ test.describe.serial("A workspace whose people webx-control keeps", () => {
     await admin?.close();
     await control("DELETE", "/admin/tenants/dga/identity", ADMIN).catch(() => {});
     for (const email of [READER, NEWCOMER]) await control("DELETE", `/admin/users/${email}`, ADMIN).catch(() => {});
+    await dgaPlan(originalPlan ?? "free").catch(() => {});
     await idp?.stop();
   });
 
@@ -99,7 +116,17 @@ test.describe.serial("A workspace whose people webx-control keeps", () => {
     await page.getByTestId("new-user-email").fill(NEWCOMER);
     await page.getByTestId("new-user-role").selectOption("author");
     await page.getByTestId("create-user-submit").click();
-    tempPassword = (await page.getByTestId("temp-password").textContent({ timeout: 20_000 }))!.trim();
+    // Studio keeps the workspace list 30 seconds: until it sees the plan set above, the seat limit refuses (rightly, for "free") and the
+    // form says so; it is sent again until the plan is seen
+    const pw = page.getByTestId("temp-password");
+    await expect.poll(async () => {
+      if (await pw.isVisible()) return "shown";
+      const said = (await page.locator(".scrim .badge.b-warn").first().textContent({ timeout: 1_000 }).catch(() => "")) || "";
+      if (/seat/i.test(said)) await page.getByTestId("create-user-submit").click();
+      else if (said) return said;
+      return "waiting";
+    }, { timeout: 60_000, intervals: [3_000] }).toBe("shown");
+    tempPassword = (await pw.textContent())!.trim();
     expect(tempPassword.length).toBeGreaterThan(8);
     await page.getByTestId("temp-password-done").click();
     await expect(page.locator(`[data-testid="user-row"][data-email="${NEWCOMER}"]`)).toBeVisible();
