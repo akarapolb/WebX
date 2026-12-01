@@ -253,12 +253,18 @@ describe("WordPress believes who is acting only from webx-control's signed token
     assert.equal((await list2(undefined, svc)).status, 403, "a credential alone");
     assert.equal((await create(undefined as unknown as string, `${prefix} svc alone`, {}, svc)).status, 403);
     // rotated with no wait here (Studio waits out its two minutes in real use): the new password works, the old one is withdrawn
-    await tool.rotate({ tenant: MAIN, engine: "wordpress", env, graceSecs: 0, log: quiet });
+    const rotated = await tool.rotate({ tenant: MAIN, engine: "wordpress", env, graceSecs: 0, log: quiet });
     const second = credentials[`${MAIN}:wordpress`];
     assert.notEqual(second.secret, first.secret);
     const svc2 = Buffer.from(`${second.principal}:${second.secret}`).toString("base64");
     assert.equal((await list2(editor(), svc2)).status, 200);
-    assert.ok([401, 403].includes((await list2(editor(), svc)).status), "the old application password is withdrawn");
+    // the old one is withdrawn at WordPress: the account keeps the new application password alone
+    const left = await wp("GET", `/wp/v2/users/${svcUserId}/application-passwords`);
+    assert.deepEqual((left.json ?? []).map((p: any) => p.uuid), [rotated.uuid], JSON.stringify({ rotated, left: left.json }));
+    assert.ok(rotated.withdrawn.length === 1, "one old password was withdrawn");
+    const oldStatus = (await wp("GET", "/wp/v2/users/me?context=edit", undefined, undefined, svc)).status;
+    console.log(`[step 10] the old application password, after the rotation: HTTP ${oldStatus}`);
+    assert.ok([401, 403].includes(oldStatus), `the old application password no longer signs in (HTTP ${oldStatus})`);
   });
 
   it("another account's token is ignored: it acts as itself", async () => {

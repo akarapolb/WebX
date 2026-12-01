@@ -444,3 +444,16 @@ add_action('rest_api_init', function () {
         },
     ]);
 });
+
+// C6 (docs/target-architecture.md): with WEBX_CONTROL_OWNS=1 in the container, the visitors' forms are webx-control's alone (decision
+// D6: the public sites send them there with PUBLIC_CONTROL_URL, and Studio reads them there), so WordPress's own form routes and
+// its captcha answer 410 Gone instead of taking a submission nobody reads any more. The posts already here stay; polls stay
+// (they are content). Unset: as before.
+// (rest_request_before_callbacks, not rest_pre_dispatch: custom-role-enforcement.php's note says why)
+add_filter('rest_request_before_callbacks', function ($response, $handler, WP_REST_Request $request) {
+    if (getenv('WEBX_CONTROL_OWNS') !== '1' || is_wp_error($response)) return $response;
+    if (preg_match('#^/webx/v1/(?:captcha|complaints|contact-messages|applications)(?:/|$)#', $request->get_route())) {
+        return new WP_Error('webx_gone', 'The forms are kept by webx-control now (WEBX_CONTROL_OWNS=1, C6).', ['status' => 410]);
+    }
+    return $response;
+}, 1, 3);

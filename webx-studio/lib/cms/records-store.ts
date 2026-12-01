@@ -27,6 +27,29 @@ export const CONTROL_RECORD_COLLECTIONS: Record<string, string> = {
   "api::release.release": "release",
 };
 
+/** C3's rest (2026-12-01): field policies, the public sites' menu items and the workspaces' own records. Held by the control plane
+ * only once the operator names each in WEBX_CONTROL_HOLDS (comma-separated: field-policy, menu-item, tenant), after copying it there
+ * (webx-control/tools/migrate-records.mjs): unlike the types above, these are read by others too (Strapi applies the field policies,
+ * the public site shows the menus, every workspace check reads the workspace's record), so each moves when its readers are ready. */
+export const CONTROL_HOLD_COLLECTIONS: Record<string, string> = {
+  "api::field-policy.field-policy": "field-policy",
+  "api::menu-item.menu-item": "menu-item",
+  "api::tenant.tenant": "tenant",
+};
+
+/** The collections WEBX_CONTROL_HOLDS names (read each time). */
+export function controlHolds(env: Record<string, string | undefined> = process.env): Set<string> {
+  return new Set((env.WEBX_CONTROL_HOLDS || "").split(",").map((s) => s.trim()).filter((s) => Object.values(CONTROL_HOLD_COLLECTIONS).includes(s)));
+}
+
+/** Every type the control plane holds now: the ones that moved before, and those of C3's rest the operator has named. */
+export function heldCollections(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const named = controlHolds(env);
+  const out: Record<string, string> = { ...CONTROL_RECORD_COLLECTIONS };
+  for (const [uid, c] of Object.entries(CONTROL_HOLD_COLLECTIONS)) if (named.has(c)) out[uid] = c;
+  return out;
+}
+
 /** Content types the control plane holds that Studio only READS from there, next to the engine's own rows: what visitors'
  * browsers report. The public site writes them (POST /api/consent-logs and /api/search-stats/log, webx-control's
  * visitors routes), to the control plane once PUBLIC_CONTROL_URL points there and to the engine until then, so the screens
@@ -93,7 +116,17 @@ export function createControlRecordsAdapter(cfg: ControlAuditConfig, collections
         await call("DELETE", `${collectionOf(uid)}/${encodeURIComponent(id)}`);
       },
     },
-    publish: { publish: unsupported("publishing"), unpublish: unsupported("publishing") },
+    // a record has no draft of its own; a menu item (C3) is published by having a publishedAt, which the public sites' route reads
+    publish: {
+      async publish(uid: string, id: string): Promise<void> {
+        if (collectionOf(uid) !== "menu-item") unsupported("publishing")();
+        await call("PUT", `menu-item/${encodeURIComponent(id)}`, { data: { publishedAt: new Date().toISOString() } });
+      },
+      async unpublish(uid: string, id: string): Promise<void> {
+        if (collectionOf(uid) !== "menu-item") unsupported("publishing")();
+        await call("PUT", `menu-item/${encodeURIComponent(id)}`, { data: { publishedAt: null } });
+      },
+    },
     media: { upload: unsupported("media"), list: unsupported("media"), update: unsupported("media"), remove: unsupported("media") },
     auth: {
       me: unsupported("users"), listRoles: unsupported("users"), listUsers: unsupported("users"),

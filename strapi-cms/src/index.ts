@@ -14,6 +14,7 @@ import { auditedByWebx } from './utils/governed-audit';
 import { acting as actingWiring, actingConfig, validTenantKey, verifyActingToken, type ActingClaims } from './utils/webx-token';
 import { actingAccess, contentActionOf, policyRoleName } from './utils/acting-rules';
 import { isServiceAccount, workspaceOfServiceAccount } from './utils/service-accounts';
+import { controlHolds } from './utils/control-holds';
 
 /** content type ที่ผูกกับ tenant (ต้อง scope) — exported so
  * api/internal/controllers/internal.ts's tenantOf() can validate its own
@@ -93,11 +94,27 @@ function warnIfTenantRelationMissingFromScoped(strapi: any) {
 
 /** Field-level RBAC — policy cache + strip ฟิลด์ที่ role ปัจจุบันไม่มีสิทธิ์เขียน (hidden/readonly) */
 let policyCache: { at: number; list: any[] } = { at: 0, list: [] };
+/** C3: once Studio keeps the field policies in webx-control (WEBX_CONTROL_HOLDS names field-policy, here as on Studio), they are read
+ * from there (GET /engine/field-policies, with the engines' credential), not from this Strapi's own copy, which stops changing. */
 async function getFieldPolicies(strapi: any) {
   const now = Date.now();
   if (now - policyCache.at > 15000) {
-    try { policyCache = { at: now, list: await strapi.db.query('api::field-policy.field-policy').findMany({ limit: 500 }) }; }
-    catch { policyCache = { at: now, list: [] }; }
+    const cfg = controlHolds('field-policy') ? actingConfig() : null;
+    try {
+      let list: any[];
+      if (cfg) {
+        const r = await fetch(`${cfg.base}/engine/field-policies`, { headers: { Authorization: `Bearer ${cfg.engineToken}` }, signal: AbortSignal.timeout(5000) });
+        if (!r.ok) throw new Error(`webx-control's field policies answered ${r.status}`);
+        const body: any = await r.json();
+        list = Array.isArray(body?.data) ? body.data : [];
+      } else {
+        list = await strapi.db.query('api::field-policy.field-policy').findMany({ limit: 500 });
+      }
+      policyCache = { at: now, list };
+    } catch {
+      // the last list read stays (none at the very start), and is asked for again in 15 seconds
+      policyCache = { at: now, list: policyCache.list };
+    }
   }
   return policyCache.list;
 }

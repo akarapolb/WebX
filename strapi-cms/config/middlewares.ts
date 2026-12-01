@@ -26,6 +26,8 @@ const config = ({ env }: Core.Config.Shared.ConfigParams): Core.Config.Middlewar
   },
   'strapi::poweredBy',
   'global::traffic-log',
+  // C6: with WEBX_CONTROL_OWNS=1 the types webx-control holds now answer 410 here (src/middlewares/control-owns.ts)
+  'global::control-owns',
   'global::admin-mfa',
   'global::seo',
   'strapi::query',

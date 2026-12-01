@@ -33,7 +33,7 @@ import { createRustAdapter } from "./rust";
 import { engineAuth } from "../engineAuth";
 import { CmsError } from "./types";
 import { controlAuditConfig, createControlAuditAdapter } from "./audit-store";
-import { CONTROL_READ_COLLECTIONS, CONTROL_RECORD_COLLECTIONS, createControlRecordsAdapter, fetchControlFile } from "./records-store";
+import { CONTROL_READ_COLLECTIONS, createControlRecordsAdapter, fetchControlFile, heldCollections } from "./records-store";
 import { controlConsentQuery, mergedList } from "./consent-merge";
 import { controlStatQuery, mergedStats, tenantKeyOf } from "./stat-merge";
 import { decorateFormRow, editableFormFields, FORM_UIDS, formInbox, formUidOf } from "./form-merge";
@@ -217,17 +217,80 @@ function bookkeepingAdapter(uid: string): CmsAdapter {
     if (controlQueueCache?.key !== k) controlQueueCache = { key: k, adapter: createControlQueueAdapter(queue) };
     return controlQueueCache.adapter;
   }
+  if (uid === TENANT_UID) return tenantStore();
   const cfg = controlAuditConfig();
-  if (!cfg || !CONTROL_RECORD_COLLECTIONS[uid]) return strapiAdapter;
-  const key = cfg.baseUrl + " " + cfg.token;
-  if (controlRecordsCache?.key !== key) controlRecordsCache = { key, adapter: createControlRecordsAdapter(cfg) };
+  const held = heldCollections();
+  if (!cfg || !held[uid]) return strapiAdapter;
+  const key = cfg.baseUrl + " " + cfg.token + " " + Object.values(held).join(",");
+  if (controlRecordsCache?.key !== key) controlRecordsCache = { key, adapter: createControlRecordsAdapter(cfg, held) };
   return controlRecordsCache.adapter;
 }
-/** True when the control plane holds this bookkeeping type (it is configured and the type has moved there) and Strapi does not.
- * A row there carries its workspace's key (`tenantKey`) where Strapi's carries a `tenant` relation, so every place that scopes,
- * stamps or checks the owner of a review or release asks this first. */
+/** True when the control plane holds this bookkeeping type (it is configured and the type has moved there, C3's rest only once the
+ * operator names it in WEBX_CONTROL_HOLDS) and Strapi does not. A row there carries its workspace's key (`tenantKey`) where Strapi's
+ * carries a `tenant` relation, so every place that scopes, stamps or checks the owner of a review, release or menu item asks this. */
 function heldByControl(uid: string): boolean {
-  return Boolean(controlAuditConfig() && CONTROL_RECORD_COLLECTIONS[uid]);
+  return Boolean(controlAuditConfig() && heldCollections()[uid]);
+}
+
+/** C3: the workspaces' own records (WEBX_CONTROL_HOLDS=tenant). Read from the control plane; written to Strapi first, which the engines
+ * still scope their content by and Strapi's sign-in reads (until C6 turns their copy off), then copied whole to the control plane by
+ * the same document id (with Strapi's id, which content relations name, as `strapiId`), so the two never differ by a field. Without
+ * the switch this is Strapi, as before. */
+let tenantStoreCache: { key: string; adapter: CmsAdapter } | null = null;
+export function tenantStore(): CmsAdapter {
+  const cfg = controlAuditConfig();
+  if (!cfg || !heldByControl(TENANT_UID)) return strapiAdapter;
+  const key = cfg.baseUrl + " " + cfg.token;
+  if (tenantStoreCache?.key === key) return tenantStoreCache.adapter;
+  const ctl = createControlRecordsAdapter(cfg, { [TENANT_UID]: "tenant" });
+  const fromControl = (row: any) => (row ? { ...row, id: row.strapiId ?? row.id } : row);
+  /** The control plane's copy of one workspace's record, made the same as Strapi's. */
+  async function copy(documentId: string): Promise<void> {
+    const row: any = await strapiAdapter.entries.get<any>(TENANT_UID, documentId).catch((e) => (e instanceof CmsError && e.status === 404 ? null : Promise.reject(e)));
+    if (!row) {
+      await ctl.entries.remove(TENANT_UID, documentId).catch((e) => (e instanceof CmsError && e.status === 404 ? undefined : Promise.reject(e)));
+      return;
+    }
+    const { id, documentId: _d, createdAt: _c, updatedAt: _u, publishedAt: _p, createdBy: _cb, updatedBy: _ub, locale: _l, localizations: _ls, ...data } = row;
+    try {
+      await ctl.entries.update(TENANT_UID, documentId, { ...data, strapiId: id });
+    } catch (e) {
+      if (!(e instanceof CmsError && e.status === 404)) throw e;
+      const r = await fetch(`${cfg!.baseUrl}/internal/records/tenant/import`, {
+        method: "POST", headers: { Authorization: `Bearer ${cfg!.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify([{ ...data, strapiId: id, documentId }]), cache: "no-store",
+      });
+      if (!r.ok) throw new CmsError("The workspace's record could not be copied to webx-control", 502);
+    }
+  }
+  const adapter: CmsAdapter = {
+    ...strapiAdapter,
+    entries: {
+      async list<T = any>(uid: string, query?: EntryQuery): Promise<EntryList<T>> {
+        const r = await ctl.entries.list<any>(uid, query);
+        return { ...r, data: r.data.map(fromControl) as T[] };
+      },
+      async get<T = any>(uid: string, id: string): Promise<T | null> {
+        return fromControl(await ctl.entries.get<any>(uid, id)) as T | null;
+      },
+      async create<T = any>(uid: string, data: Record<string, any>, opts?: { locale?: string }): Promise<T> {
+        const made: any = await strapiAdapter.entries.create<any>(uid, data, opts);
+        await copy(String(made?.documentId));
+        return made as T;
+      },
+      async update<T = any>(uid: string, id: string, data: Record<string, any>, opts?: { locale?: string }): Promise<T> {
+        const r: any = await strapiAdapter.entries.update<any>(uid, id, data, opts);
+        await copy(String(r?.documentId ?? id));
+        return r as T;
+      },
+      async remove(uid: string, id: string): Promise<void> {
+        await strapiAdapter.entries.remove(uid, id);
+        await copy(String(id));
+      },
+    },
+  };
+  tenantStoreCache = { key, adapter };
+  return adapter;
 }
 // What visitors' browsers reported to the control plane (cookie choices, searches), read next to the engine's own rows
 // — the public site writes to one or the other until it is switched, so the screens show both (lib/cms/consent-merge.ts,
@@ -455,7 +518,7 @@ async function refreshTenantCache(): Promise<typeof tenantCache> {
   const now = Date.now();
   if (now - tenantCache.at > 30_000 || tenantCache.byKey.size === 0) {
     let data: any[];
-    try { ({ data } = await strapiBookkeeping(() => strapiAdapter.entries.list<any>(TENANT_UID, { pageSize: 500 }))); }
+    try { ({ data } = await strapiBookkeeping(() => tenantStore().entries.list<any>(TENANT_UID, { pageSize: 500 }))); }
     catch { return tenantCache; }
     const byEmail = new Map<string, Tenant>();
     const byKey = new Map<string, Tenant>();
@@ -551,13 +614,13 @@ export async function applyStripeWebhookUpdate(by: { tenantKey?: string; stripeC
   let target: Tenant | null = by.tenantKey ? await resolveTenantByKey(by.tenantKey) : null;
   if (!target && by.stripeCustomerId) {
     const { data } = await strapiBookkeeping(() =>
-      strapiAdapter.entries.list<any>(TENANT_UID, { pageSize: 1, filter: [{ field: "stripeCustomerId", op: "eq", value: by.stripeCustomerId! }] })
+      tenantStore().entries.list<any>(TENANT_UID, { pageSize: 1, filter: [{ field: "stripeCustomerId", op: "eq", value: by.stripeCustomerId! }] })
     );
     const t = data[0];
     if (t) target = { key: t.key, id: t.id, documentId: t.documentId };
   }
   if (!target) return null;
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, target!.documentId ?? target!.id, fields));
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, target!.documentId ?? target!.id, fields));
   invalidateTenantCache();
   const actor: CurrentUser = { id: "stripe-webhook", email: "billing@system", roles: [], isSuperAdmin: true };
   await writeAudit("billing_webhook", TENANT_UID, target.documentId ?? target.id, actor, target.key);
@@ -701,7 +764,7 @@ export async function selfServeSignup(input: {
 
     let tenant: any;
     try {
-      tenant = await strapiAdapter.entries.create(TENANT_UID, {
+      tenant = await tenantStore().entries.create(TENANT_UID, {
         key, name: orgName, active: true, plan: "free", seats: 3, subscriptionStatus: "active",
         adminEmails: [email], engine: "strapi",
         brand: { orgName: { th: orgName, en: orgName } },
@@ -718,7 +781,7 @@ export async function selfServeSignup(input: {
     } catch (e) {
       // A workspace with no real admin account behind it is worse than no
       // workspace at all — don't leave the orphan around.
-      await strapiAdapter.entries.remove(TENANT_UID, tenant.documentId ?? tenant.id).catch(() => {});
+      await tenantStore().entries.remove(TENANT_UID, tenant.documentId ?? tenant.id).catch(() => {});
       throw e;
     }
 
@@ -889,7 +952,7 @@ export async function saveTenantSsoConfig(tenantKey: string, input: {
     realm: input.realm ?? existing.realm,
     clientSecretEnc: input.clientSecret ? encrypt(input.clientSecret) : existing.clientSecretEnc,
   };
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { sso }));
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { sso }));
   invalidateTenantCache();
   await writeAudit("sso_config_update", TENANT_UID, target.documentId ?? target.id, caller, tenantKey);
 }
@@ -961,7 +1024,7 @@ export async function saveMfaRequirement(mfaRequired: boolean): Promise<void> {
     const row = await resolveTenantByKey(eff.key);
     if (!row) throw new CmsError("Unknown workspace", 404);
     const security: SecurityFeatures = { mfaRequired, mfaRequiredAt: mfaRequired ? saved.mfaRequiredAt ?? new Date().toISOString() : undefined };
-    await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, row.documentId ?? row.id, { features: { ...(row.features || {}), security } }));
+    await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, row.documentId ?? row.id, { features: { ...(row.features || {}), security } }));
     invalidateTenantCache();
     await writeAudit(mfaRequired ? "security_mfa_require_enable" : "security_mfa_require_disable", TENANT_UID, row.documentId ?? row.id, caller, eff.key);
     return;
@@ -976,7 +1039,7 @@ export async function saveMfaRequirement(mfaRequired: boolean): Promise<void> {
     mfaRequired,
     mfaRequiredAt: mfaRequired ? (existing.mfaRequired ? existing.mfaRequiredAt : new Date().toISOString()) : undefined,
   };
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { features: { ...(target.features || {}), security } }));
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { features: { ...(target.features || {}), security } }));
   invalidateTenantCache();
   await writeAudit(mfaRequired ? "security_mfa_require_enable" : "security_mfa_require_disable", TENANT_UID, target.documentId ?? target.id, caller, eff.key);
 }
@@ -1055,7 +1118,7 @@ export async function ssoLogin(tenantKey: string, rawEmail: string): Promise<{ t
     // of which tenant happened to trigger the credential's creation.
     const roster = new Set((target.adminEmails || []).map((e) => e.toLowerCase()));
     if (!roster.has(email)) {
-      await strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: [...(target.adminEmails || []), email] });
+      await tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: [...(target.adminEmails || []), email] });
       invalidateTenantCache();
     }
 
@@ -1376,7 +1439,7 @@ export async function deleteCustomRole(tenantKey: string, roleKey: string): Prom
     const touched = Object.entries(assignments).filter(([, rk]) => rk === roleKey);
     if (touched.length) {
       touched.forEach(([email]) => delete assignments[email]);
-      await strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { customRoleAssignments: assignments });
+      await tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { customRoleAssignments: assignments });
       invalidateTenantCache();
     }
   }
@@ -1407,7 +1470,7 @@ export async function assignCustomRole(tenantKey: string, email: string, roleKey
   const map = { ...(target.customRoleAssignments || {}) };
   const key = email.toLowerCase();
   if (roleKey) map[key] = roleKey; else delete map[key];
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { customRoleAssignments: map }));
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { customRoleAssignments: map }));
   invalidateTenantCache();
   await writeAudit(roleKey ? "custom_role_assign" : "custom_role_unassign", TENANT_UID, target.documentId ?? target.id, caller, tenantKey);
 }
@@ -1719,7 +1782,7 @@ async function getFieldPolicies(): Promise<any[]> {
   const now = Date.now();
   if (now - policyCache.at > 15_000) {
     try {
-      const { data } = await strapiBookkeeping(() => strapiAdapter.entries.list<any>(FIELD_POLICY_UID, { pageSize: 500 }));
+      const { data } = await strapiBookkeeping(() => bookkeepingAdapter(FIELD_POLICY_UID).entries.list<any>(FIELD_POLICY_UID, { pageSize: 500 }));
       policyCache = { at: now, list: data };
     } catch {
       // See getCustomRoles()'s own comment just above — same fix, same
@@ -1880,6 +1943,14 @@ async function governedTenantChanges(eff: Tenant, data?: Record<string, any>): P
  * caller's key, so without this a caller could take another workspace's row over by updating it. A row with no workspace (one
  * migrated from before rows were stamped) is nobody's a scoped caller may be; a row that is not there answers like a foreign one,
  * so ids cannot be probed. */
+/** A menu item is published and unpublished only by its own workspace (C3; tenantGuard covers the workspace-scoped content types,
+ * which menu items are not): checked where it is held. */
+async function assertOwnsMenuItem(uid: string, id: string, eff: Tenant | null): Promise<void> {
+  if (uid !== MENU_ITEM_UID || !eff) return;
+  if (heldByControl(uid)) return assertOwnsControlRow(uid, id, eff);
+  const owner = await trueOwnerOf(uid, id);
+  if (owner && owner !== eff.key) throw new CmsError("Cross-tenant operation not permitted", 403);
+}
 async function assertOwnsControlRow(uid: string, id: string, eff: Tenant): Promise<void> {
   const row: any = await strapiBookkeeping(() => bookkeepingAdapter(uid).entries.get(uid, id)).catch((e) => {
     if (e instanceof CmsError && (e.status === 404 || e.status === 400)) return null;
@@ -1935,8 +2006,12 @@ async function assertBookkeepingWriteAllowed(uid: string, id: string | null, eff
     }
   }
   if (uid === MENU_ITEM_UID && id) {
-    const owner = await trueOwnerOf(uid, id);
-    if (owner && owner !== eff.key) throw new CmsError("Cross-tenant operation not permitted", 403);
+    if (heldByControl(uid)) {
+      await assertOwnsControlRow(uid, id, eff);
+    } else {
+      const owner = await trueOwnerOf(uid, id);
+      if (owner && owner !== eff.key) throw new CmsError("Cross-tenant operation not permitted", 403);
+    }
   }
   if (uid === BREAKING_NEWS_UID && id) {
     const owner = await trueOwnerOf(uid, id);
@@ -1984,7 +2059,7 @@ function tenantStamp(uid: string, eff: Tenant | null): Record<string, any> {
   // trueOwnerOf-based guard above, which silently no-ops on a null owner)
   // across every workspace.
   // The control plane holds them by the workspace's key instead of a relation (heldByControl).
-  if ((uid === REVIEW_UID || uid === RELEASE_UID) && heldByControl(uid)) return { tenantKey: eff.key };
+  if ((uid === REVIEW_UID || uid === RELEASE_UID || uid === MENU_ITEM_UID) && heldByControl(uid)) return { tenantKey: eff.key };
   return (SCOPED.has(uid) || uid === REVIEW_UID || uid === RELEASE_UID) ? { tenant: eff.id } : {};
 }
 
@@ -2200,7 +2275,7 @@ async function mirrorMemberIn(target: Tenant, mode: "both" | "control", p: { ema
   const roster = t.adminEmails || [];
   const assignments = { ...(t.customRoleAssignments || {}) };
   if (p.customRole) assignments[email] = p.customRole; else delete assignments[email];
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, t.documentId ?? t.id, {
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, t.documentId ?? t.id, {
     adminEmails: roster.some((e) => e.toLowerCase() === email) ? roster : [...roster, email], customRoleAssignments: assignments,
   }));
   invalidateTenantCache();
@@ -2263,7 +2338,7 @@ async function mirrorMemberOut(target: Tenant, rawEmail: string): Promise<boolea
   const t = (await resolveTenantByKey(target.key)) ?? target;
   const assignments = { ...(t.customRoleAssignments || {}) };
   delete assignments[email];
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, t.documentId ?? t.id, {
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, t.documentId ?? t.id, {
     adminEmails: (t.adminEmails || []).filter((e) => e.toLowerCase() !== email), customRoleAssignments: assignments,
   }));
   invalidateTenantCache();
@@ -2502,7 +2577,7 @@ export async function saveAgentPolicy(tenantKey: string, input: AgentTenantSetti
       background: Boolean(input.background), schedules: Boolean(input.schedules),
     },
   };
-  await strapiBookkeeping(() => strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { features }));
+  await strapiBookkeeping(() => tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { features }));
   invalidateTenantCache();
   await writeAudit("agent_policy_update", TENANT_UID, target.documentId ?? target.id, caller, tenantKey);
 }
@@ -3585,7 +3660,7 @@ export const governed = {
       if (!current.has(input.email.toLowerCase())) {
         const updated = [...(target.adminEmails || []), input.email];
         await strapiBookkeeping(() =>
-          strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: updated })
+          tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: updated })
         );
         invalidateTenantCache();
       }
@@ -3649,7 +3724,7 @@ export const governed = {
       if (!(target.adminEmails || []).some((e) => e.toLowerCase() === email)) throw new CmsError("Not a member of this workspace", 404);
       const remaining = (target.adminEmails || []).filter((e) => e.toLowerCase() !== email);
       await strapiBookkeeping(() =>
-        strapiAdapter.entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: remaining })
+        tenantStore().entries.update(TENANT_UID, target.documentId ?? target.id, { adminEmails: remaining })
       );
       invalidateTenantCache();
 
@@ -3874,7 +3949,7 @@ export const governed = {
       if (WP_SCOPED.has(uid) && result && eff && (acting ? result.tenantKey !== eff.key : result.tenantKey && result.tenantKey !== eff.key)) {
         throw new CmsError("Cross-tenant operation not permitted", 403);
       }
-      if ((uid === REVIEW_UID || uid === RELEASE_UID) && result && eff && heldByControl(uid) && String(result.tenantKey || "") !== eff.key) {
+      if ((uid === REVIEW_UID || uid === RELEASE_UID || uid === MENU_ITEM_UID) && result && eff && heldByControl(uid) && String(result.tenantKey || "") !== eff.key) {
         // held by the control plane: the row carries its workspace's key itself, so there is no relation to look up
         throw new CmsError("Cross-tenant operation not permitted", 403);
       }
@@ -4034,6 +4109,7 @@ export const governed = {
     // No separate "unpublish" flag in the permission matrix — publish and
     // unpublish share the one checkbox.
     if (crp && !crp.publish) throw new CmsError("Your role does not permit unpublishing this content", 403);
+    await assertOwnsMenuItem(uid, id, eff);
     await withContentAdapter(uid, async (cms) => {
       await tenantGuard(uid, id, eff, cms);
       await cms.publish.unpublish(uid, id, opts);
@@ -4041,7 +4117,7 @@ export const governed = {
     await writeAudit("unpublish", uid, id, user, eff?.key ?? null);
     // Unpublishing changes what the public site should show too (Phase 7) —
     // not awaited, see requestPublicSiteRebuild's own reasoning.
-    requestPublicSiteRebuild();
+    requestPublicSiteRebuild(eff?.key);
   },
 };
 
@@ -4098,6 +4174,7 @@ async function doPublish(uid: string, id: string, actor: CurrentUser, opts?: { l
   const crp = await resolveCustomRolePermissions(actor, eff, uid);
   if (crp && !crp.publish) throw new CmsError("Your role does not permit publishing this content", 403);
   await assertReviewApprovedIfEngaged(uid, id, eff?.key ?? null);
+  await assertOwnsMenuItem(uid, id, eff);
   const run = async (ad: CmsAdapter) => { await tenantGuard(uid, id, eff, ad); await ad.publish.publish(uid, id, opts); };
   // Mirrors withContentAdapter's own routing (see that function's header
   // comment) — without this, a bookkeeping uid (e.g. menu-item) published
@@ -4107,13 +4184,13 @@ async function doPublish(uid: string, id: string, actor: CurrentUser, opts?: { l
   // publish() to parity, including the service-token credential elevation
   // (not just swapping which adapter object is used).
   if (adapter) await run(adapter);
-  else if (BOOKKEEPING_UIDS.has(uid)) await strapiBookkeeping(() => run(strapiAdapter));
+  else if (BOOKKEEPING_UIDS.has(uid)) await strapiBookkeeping(() => run(bookkeepingAdapter(uid)));
   else await run(await activeAdapter());
   await writeAudit("publish", uid, id, actor, eff?.key ?? null);
   // Covers both the direct publish() path and every item the release
   // scheduler publishes (Phase 7) — one debounced rebuild either way, not
   // awaited here (see requestPublicSiteRebuild's own reasoning).
-  requestPublicSiteRebuild();
+  requestPublicSiteRebuild(eff?.key);
 }
 
 const SCHEDULER_ACTOR: CurrentUser = { id: "scheduler", email: "scheduler@webx", roles: [], isSuperAdmin: true };

@@ -45,6 +45,17 @@ const strapiRows = {
   "api::agent-thread.agent-thread": [
     { id: 1, documentId: "thr00000000000000000001a", tenantKey: "dga", ownerEmail: "editor@dga.local", title: "Thread", messages: [{ role: "user", content: "hi" }], createdAt: "2026-10-02T01:00:00.000Z", updatedAt: "2026-10-02T02:00:00.000Z" },
   ],
+  // C3's rest, moved only with --types
+  "api::field-policy.field-policy": [
+    { id: 1, documentId: "fpl00000000000000000001a", role: "Author", contentType: "api::article.article", hidden: ["seo"], readonly: ["slug"], createdAt: "2026-10-05T01:00:00.000Z", updatedAt: "2026-10-05T01:00:00.000Z" },
+  ],
+  "api::menu-item.menu-item": [
+    { id: 1, documentId: "mnu00000000000000000001a", tenant: "dga", label: "บริการ", labelEn: "Services", url: "/services", order: 1, openNewTab: false, megaMenu: null, publishedAt: "2026-10-06T01:00:00.000Z", createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+    { id: 2, documentId: "mnu00000000000000000002b", tenant: "pea", label: "ข่าว", url: "/news", order: 2, publishedAt: null, createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+  ],
+  "api::tenant.tenant": [
+    { id: 7, documentId: "tnt00000000000000000007a", key: "dga", name: "DGA", engine: "strapi", plan: "pro", adminEmails: ["editor@dga.local"], features: { agent: { level: "draft" } }, createdAt: "2026-09-01T01:00:00.000Z", updatedAt: "2026-11-01T01:00:00.000Z" },
+  ],
 };
 const broken = new Set();
 const fake = createServer((req, res) => {
@@ -115,6 +126,22 @@ try {
   const filed = await run("--default-tenant", "dga");
   const r3 = await read("review", "rev00000000000000000003c");
   check("--default-tenant files the review that had no workspace", filed.code === 0 && r3?.tenantKey === "dga" && /1 row\(s\) had no tenant \(filed under dga\)/.test(filed.out), filed.out + filed.err);
+
+  // C3's rest: only when named, one type or more at a time
+  check("without --types, C3's rest stays in Strapi", (await list("field-policy")).length === 0 && (await list("menu-item")).length === 0 && (await list("tenant")).length === 0);
+  const later = await run("--types", "field-policy,menu-item,tenant");
+  check("--types moves exactly the types it names", later.code === 0 && /field-policy: read 1: 1 added/.test(later.out) && /menu-item: read 2: 2 added/.test(later.out) && /tenant: read 1: 1 added/.test(later.out) && !/review:/.test(later.out), later.out + later.err);
+  const fp = await read("field-policy", "fpl00000000000000000001a");
+  check("a field policy moves as it is", fp && fp.role === "Author" && fp.contentType === "api::article.article" && fp.hidden[0] === "seo" && fp.readonly[0] === "slug", JSON.stringify(fp));
+  const m1 = await read("menu-item", "mnu00000000000000000001a"), m2 = await read("menu-item", "mnu00000000000000000002b");
+  check("a menu item names its workspace by key and keeps whether it is published", m1?.tenantKey === "dga" && m1.publishedAt === "2026-10-06T01:00:00.000Z" && m1.labelEn === "Services" && m2?.tenantKey === "pea" && m2.publishedAt === null, JSON.stringify([m1, m2]));
+  const t7 = await read("tenant", "tnt00000000000000000007a");
+  check("a workspace's record keeps Strapi's id, which the engines' content names it by", t7?.strapiId === 7 && t7.key === "dga" && t7.plan === "pro" && t7.features.agent.level === "draft" && t7.adminEmails[0] === "editor@dga.local", JSON.stringify(t7));
+  // the public route answers for a registered workspace only (D9)
+  await fetch(`${BASE}/admin/tenants/dga`, { method: "PUT", headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, body: JSON.stringify({ engine: "strapi", publicTemplate: "gov-portal" }) });
+  const pub = await fetch(`${BASE}/api/menu-items?tenant=dga`).then((r) => r.json());
+  check("the public sites' route gives a workspace's published menu items", pub.data.length === 1 && pub.data[0].label === "บริการ" && (await fetch(`${BASE}/api/menu-items?tenant=nowhere`)).status === 404, JSON.stringify(pub));
+  check("an unknown type is refused before anything moves", (await run("--types", "menu-items")).code === 2);
 
   // a page that cannot be read stops that type, says why, and exits non-zero; the other types still move
   strapiRows["api::release.release"].push({ id: 3, documentId: "rel00000000000000000003c", tenant: "dga", name: "Later", state: "draft", items: [], createdAt: "2026-11-06T01:00:00.000Z", updatedAt: "2026-11-06T01:00:00.000Z" });

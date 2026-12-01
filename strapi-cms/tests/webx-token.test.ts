@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
 import { actingConfig, createKeySet, createModeLookup, parseJwks, verifyActingToken, LEEWAY_SECS } from '../src/utils/webx-token';
 import { actingAccess, contentActionOf, policyRoleName } from '../src/utils/acting-rules';
 import { isServiceAccount, serviceAccounts, workspaceOfServiceAccount } from '../src/utils/service-accounts';
+import { controlHolds } from '../src/utils/control-holds';
+import { movedTarget } from '../src/middlewares/control-owns';
 
 const { privateKey: KEY, publicKey: PUB } = crypto.generateKeyPairSync('ed25519');
 const JWK = PUB.export({ format: 'jwk' }) as { x: string };
@@ -166,4 +168,27 @@ test("a workspace's own service account (C4 step 10): svc-<key> at the service d
   assert.equal(workspaceOfServiceAccount('dga-editor@dga.local', {}), null);
   assert.equal(workspaceOfServiceAccount(undefined, {}), null);
   assert.equal(isServiceAccount('svc-pea@svc.webx.internal', {}), true, 'it may carry an acting token');
+});
+
+test("C3: what webx-control holds is named by the operator, one type at a time", () => {
+  assert.equal(controlHolds('field-policy', {}), false);
+  assert.equal(controlHolds('field-policy', { WEBX_CONTROL_HOLDS: 'menu-item, field-policy' }), true);
+  assert.equal(controlHolds('field', { WEBX_CONTROL_HOLDS: 'field-policy' }), false, 'a whole name only');
+});
+
+test("C6: with WEBX_CONTROL_OWNS=1 Strapi's copies of what webx-control holds answer 410; content and the rest stay", () => {
+  const on = { WEBX_CONTROL_OWNS: '1' };
+  assert.equal(movedTarget('/api/audit-logs', {}), null, 'off: as before');
+  assert.equal(movedTarget('/api/audit-logs', on), '/api/audit-logs');
+  assert.equal(movedTarget('/api/complaints/track/ABC', on), '/api/complaints');
+  assert.equal(movedTarget('/content-manager/collection-types/api::review.review/x', on), 'api::review.review');
+  assert.equal(movedTarget('/content-manager/collection-types/api%3A%3Arelease.release', on), 'api::release.release');
+  assert.equal(movedTarget('/api/captcha', on), '/api/captcha');
+  assert.equal(movedTarget('/api/assist/ask', on), '/api/assist/');
+  assert.equal(movedTarget('/api/search-stats/log', on), '/api/search-stats');
+  for (const kept of ['/api/articles', '/api/faqs', '/api/tenants/keys', '/api/custom-roles', '/content-manager/collection-types/api::article.article', '/api/internal/health', '/admin/login', '/api/menu-items']) {
+    assert.equal(movedTarget(kept, on), null, kept);
+  }
+  assert.equal(movedTarget('/api/menu-items', { ...on, WEBX_CONTROL_HOLDS: 'menu-item' }), '/api/menu-items', 'once held');
+  assert.equal(movedTarget('/content-manager/collection-types/api::field-policy.field-policy', { ...on, WEBX_CONTROL_HOLDS: 'field-policy' }), 'api::field-policy.field-policy');
 });

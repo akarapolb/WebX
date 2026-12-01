@@ -15,6 +15,7 @@ import { exec } from "node:child_process";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
+import { controlAuditConfig } from "./cms/audit-store";
 
 const PUBLIC_SITE_DIR = process.env.PUBLIC_SITE_DIR || path.resolve(process.cwd(), "../public-site");
 const AUTO_REBUILD = process.env.PUBLIC_SITE_AUTO_REBUILD !== "off";
@@ -39,7 +40,29 @@ let lastError: string | null = null;
  * that triggered it. Failures are caught and logged here, not thrown —
  * same reasoning as writeAudit in governance.ts: a side-effect must never
  * roll back or surface as an error on the content action that triggered it. */
-export function requestPublicSiteRebuild(): void {
+export function requestPublicSiteRebuild(tenantKey?: string): void {
+  // C6: the rebuild trigger is the control plane's (webx-control/src/rebuilds.rs) once the operator says so: it hears of every
+  // change, waits for things to go quiet, and calls its build hook (this Studio's /api/internal/rebuild?from=control, or a deploy
+  // pipeline). Not awaited, never thrown, as below: a publish must not fail on it
+  const cfg = process.env.WEBX_CONTROL_REBUILDS === "1" ? controlAuditConfig() : null;
+  if (cfg) {
+    void fetch(`${cfg.baseUrl}/internal/rebuilds`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(tenantKey ? { tenantKey } : {}),
+      cache: "no-store",
+    }).then(
+      (r) => { if (!r.ok) console.error(`[public-site] webx-control did not take the rebuild request: HTTP ${r.status}`); },
+      (e) => console.error(`[public-site] webx-control cannot be reached for the rebuild request: ${e?.message || e}`),
+    );
+    return;
+  }
+  buildPublicSiteSoon();
+}
+
+/** The build here, debounced and single-flight: what requestPublicSiteRebuild did before C6, and what webx-control's build hook
+ * asks for when it names this Studio. */
+export function buildPublicSiteSoon(): void {
   if (!AUTO_REBUILD || !existsSync(PUBLIC_SITE_DIR)) return;
   if (building) { pendingRebuild = true; return; }
   if (debounceTimer) clearTimeout(debounceTimer);

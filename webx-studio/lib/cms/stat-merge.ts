@@ -30,6 +30,8 @@ export function tenantKeyOf(query: EntryQuery | undefined): string | null {
 /** One list of per-query counts out of two sources, added up per key and cut to the requested page. `oneWorkspace` says the
  * rows are all one workspace's (the engine's rows do not say which), so the key is language and query alone. */
 export async function mergedStats<T extends Row>(own: ListFn<T>, control: ListFn<T>, query: EntryQuery | undefined, oneWorkspace: boolean): Promise<EntryList<T>> {
+  // C6: the engine's counts are switched off with WEBX_CONTROL_OWNS=1 (consent-merge.ts, engineCopiesOff)
+  if (process.env.WEBX_CONTROL_OWNS === "1") own = (async () => ({ data: [], total: 0, pageCount: 0 })) as ListFn<T>;
   const page = Math.max(1, query?.page ?? 1);
   const size = Math.max(1, query?.pageSize ?? 25);
   const sort = query?.sort || "count:DESC";

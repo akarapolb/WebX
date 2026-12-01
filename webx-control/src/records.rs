@@ -41,8 +41,10 @@ fn ref_sql(d: Dialect) -> String {
     }
 }
 
-/// The collections served here, by the route name Studio uses (the content type's singular name).
-pub const COLLECTIONS: [&str; 11] = ["custom-role", "page-template", "page-version", "consent-log", "complaint", "application", "registration", "contact-message", "agent-thread", "review", "release"];
+/// The collections served here, by the route name Studio uses (the content type's singular name). The last three are C3's rest
+/// (2026-12-01): field policies (read by Strapi too, `GET /engine/field-policies`), the public sites' menu items (read by them,
+/// `GET /api/menu-items`) and the workspaces' own records; Studio holds each here once its operator names it in WEBX_CONTROL_HOLDS.
+pub const COLLECTIONS: [&str; 14] = ["custom-role", "page-template", "page-version", "consent-log", "complaint", "application", "registration", "contact-message", "agent-thread", "review", "release", "field-policy", "menu-item", "tenant"];
 
 fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
@@ -240,6 +242,9 @@ pub fn list(conn: &Connection, collection: &str, q: &Query) -> Result<(Vec<Value
                     _ => { wh.push(format!("{t} {sym} ?")); args.push(Sql::Text(f.value.clone())); }
                 }
             }
+            // whether a field has a value at all (C3: a menu item is published when it has a publishedAt), as Strapi's $notNull/$null
+            "notNull" => wh.push(format!("{t} IS NOT NULL")),
+            "null" => wh.push(format!("{t} IS NULL")),
             other => return Err(format!("unsupported filter operator {other}")),
         }
     }
@@ -299,6 +304,18 @@ mod tests {
     }
     fn q(filters: &[(&str, &str, &str)]) -> Query {
         Query { filters: filters.iter().map(|(f, o, v)| Filter { field: f.to_string(), op: o.to_string(), value: v.to_string() }).collect(), sort: None, page: 1, page_size: 25 }
+    }
+
+    #[test]
+    fn c3_s_collections_and_a_field_with_a_value_or_none() {
+        assert!(known("field-policy") && known("menu-item") && known("tenant"));
+        let c = db();
+        create(&c, "menu-item", &json!({"tenantKey": "dga", "label": "live", "order": 1, "publishedAt": NOW}), NOW).unwrap();
+        create(&c, "menu-item", &json!({"tenantKey": "dga", "label": "draft", "order": 2}), NOW).unwrap();
+        create(&c, "menu-item", &json!({"tenantKey": "dga", "label": "unpublished", "order": 3, "publishedAt": null}), NOW).unwrap();
+        let (live, n) = list(&c, "menu-item", &q(&[("publishedAt", "notNull", "")])).unwrap();
+        assert_eq!((n, live[0]["label"].as_str()), (1, Some("live")));
+        assert_eq!(list(&c, "menu-item", &q(&[("publishedAt", "null", "")])).unwrap().1, 2, "absent and null alike");
     }
 
     #[test]

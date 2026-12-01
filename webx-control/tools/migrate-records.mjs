@@ -16,24 +16,54 @@
 // that no workspace's filter reaches (one made before rows were stamped with their workspace) is reported and left in Strapi;
 // --default-tenant files such rows under that workspace instead.
 //
+// C3's rest (2026-12-01): field policies, menu items and the workspaces' own records move only when named, one at a time, before
+// the operator names the same in WEBX_CONTROL_HOLDS (Studio, Strapi, the public site's build):
+//     node tools/migrate-records.mjs --types field-policy,menu-item,tenant
+// A menu item keeps its publishedAt (the public sites show the published ones), a workspace's record Strapi's id as strapiId (the
+// engines' content names it by that, until C6). Without --types the five types above move, as before.
+//
 // Exit code: 0 done, 1 something failed (what is said on stderr), 2 a setting is missing.
 
-const TYPES = {
+const FIRST = {
   "api::page-template.page-template": "page-template",
   "api::page-version.page-version": "page-version",
   "api::agent-thread.agent-thread": "agent-thread",
   "api::review.review": "review",
   "api::release.release": "release",
 };
+// C3's rest: moved only when named with --types
+const LATER = {
+  "api::field-policy.field-policy": "field-policy",
+  "api::menu-item.menu-item": "menu-item",
+  "api::tenant.tenant": "tenant",
+};
 // the types whose rows name their workspace by a relation in Strapi, by a key here
-const BY_TENANT = new Set(["api::review.review", "api::release.release"]);
+const BY_TENANT = new Set(["api::review.review", "api::release.release", "api::menu-item.menu-item"]);
 // Strapi's own bookkeeping, not part of the record
 const DROP = new Set(["id", "createdBy", "updatedBy", "publishedAt", "locale", "localizations", "status"]);
-// a release's publishedAt is when it was published: a field of the record, not Strapi's
-const KEEP = { "api::release.release": ["publishedAt"] };
+// a release's publishedAt is when it was published, a menu item's whether it is shown: fields of the record, not Strapi's
+const KEEP = { "api::release.release": ["publishedAt"], "api::menu-item.menu-item": ["publishedAt"] };
+// a workspace's record keeps Strapi's id, which the engines' content names it by
+const STRAPI_ID = new Set(["api::tenant.tenant"]);
+
+/** The types to move: --types names some (by collection: field-policy, menu-item, tenant, or the first five's), else the first five. */
+function typesFromArgs() {
+  const i = process.argv.indexOf("--types");
+  if (i < 0) return FIRST;
+  const want = new Set(String(process.argv[i + 1] || "").split(",").map((s) => s.trim()).filter(Boolean));
+  const all = { ...FIRST, ...LATER };
+  const picked = Object.fromEntries(Object.entries(all).filter(([, c]) => want.has(c)));
+  const unknown = [...want].filter((c) => !Object.values(all).includes(c));
+  if (unknown.length || !Object.keys(picked).length) {
+    console.error(`--types takes ${Object.values(all).join(", ")}${unknown.length ? ` (not ${unknown.join(", ")})` : ""}`);
+    throw Object.assign(new Error(), { exit: 2 });
+  }
+  return picked;
+}
 const PAGE = 200;
 
 async function main() {
+  const TYPES = typesFromArgs();
   const need = (k) => { const v = process.env[k]; if (!v) { console.error(`${k} is required`); throw Object.assign(new Error(), { exit: 2 }); } return v; };
   const STRAPI = need("STRAPI_URL").replace(/\/$/, "");
   const CONTROL = need("WEBX_CONTROL_URL").replace(/\/$/, "");
@@ -76,6 +106,7 @@ async function main() {
     const clean = (row, tenant) => {
       const doc = Object.fromEntries(Object.entries(row).filter(([k, v]) => v !== undefined && (!DROP.has(k) || keep.includes(k)) && !(byTenant && k === "tenant")));
       if (tenant) doc.tenantKey = tenant;
+      if (STRAPI_ID.has(uid)) doc.strapiId = row.id;
       return doc;
     };
     let read = 0, added = 0, skipped = 0, unassigned = 0;

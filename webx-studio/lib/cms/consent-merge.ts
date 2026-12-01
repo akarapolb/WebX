@@ -43,7 +43,15 @@ export async function firstRows<T>(list: ListFn<T>, q: EntryQuery, need: number)
 /** One list out of two sources: the same query goes to both, the rows are put in the query's sort order (newest first by
  * default) and the requested page is cut from the result. A page that would reach past DEEPEST rows is refused rather
  * than answered wrongly. */
+/** C6: with WEBX_CONTROL_OWNS=1 the engines' copies of what webx-control holds are switched off (they answer 410), so the lists read
+ * next to them read webx-control alone. Read each time. */
+export function engineCopiesOff(env: Record<string, string | undefined> = process.env): boolean {
+  return env.WEBX_CONTROL_OWNS === "1";
+}
+const NONE = async () => ({ data: [], total: 0, pageCount: 0 });
+
 export async function mergedList<T extends Row>(own: ListFn<T>, control: ListFn<T>, query?: EntryQuery): Promise<EntryList<T>> {
+  if (engineCopiesOff()) own = NONE as ListFn<T>;
   const page = Math.max(1, query?.page ?? 1);
   const size = Math.max(1, query?.pageSize ?? 25);
   const need = page * size;

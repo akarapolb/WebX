@@ -12,13 +12,21 @@ it and tested for conformance. Derived from the code as of November 2026:
 
 Where this document and the code disagree, the code wins; fix the document.
 
+**Rewritten for C6 (decision D4, 2026-12-01).** An engine is a content engine only. What it used to host beside the content now
+belongs to the WebX control plane (`webx-control`): the workspaces and who belongs to them, sign-in, sessions, second factors and
+roles (C2, C4); the bookkeeping (audit log, page templates and versions, reviews, releases, the agent's threads, custom roles, field
+policies, menu items: C3); the visitors' runtime routes and form inboxes, the job queue (C5); and the rebuild trigger (C6). With
+`WEBX_CONTROL_OWNS=1` an engine's own copies of those answer 410 (Strapi: `src/middlewares/control-owns.ts`; WordPress: the form
+routes in `public-forms-api.php`). What an engine still has to provide: the content model and its entries, drafts and publishing,
+locales, media, the read API, and checking who a write is for (section 8a).
+
 ## 1. Two consumers, two surfaces
 
 | Consumer | When | Surface | Auth |
 |---|---|---|---|
-| WebX Studio (server side, BFF) | Editing | **Write API**: `CmsAdapter` (schema, entries, publish, media, auth) | Editor's session token, kept server-side in an httpOnly cookie |
-| public-site build | `next build` (static export) | **Read API**: public REST, published content only | None (public read) |
-| Visitor's browser | Run time | **Public runtime API**: assistant, forms, consent, search analytics, tenant contact | None; rate-limited per IP |
+| WebX Studio (server side, BFF) | Editing | **Write API**: `CmsAdapter` (schema, entries, publish, media) | The workspace's own service account (C4 step 10; the shared one where a workspace has none) **plus** webx-control's signed acting token for the person or job (section 8a). Before C4, the editor's own engine session token, kept server-side in an httpOnly cookie: the way a workspace on `legacy` still signs in |
+| public-site build | `next build` (static export) | **Read API**: public REST, published content only | None (public read); the workspace list, identity and menus from webx-control (`WEBX_CONTROL_URL`, C2 and C3) |
+| Visitor's browser | Run time | **Public runtime API**: assistant, forms, consent, search analytics, tenant contact | None; rate-limited per IP. Served by webx-control (`PUBLIC_CONTROL_URL`, C5); an engine's own copies are switched off with `WEBX_CONTROL_OWNS=1` (C6) |
 
 A read-only engine (section 9) only has to provide the read API. Studio keeps
 writing to the existing engine.
@@ -175,7 +183,9 @@ level deep, media expanded). WordPress tenants are read through
 
 ## 7. Public runtime API (visitor's browser)
 
-Called with `PUBLIC_CMS_URL` (empty means switched off, see
+**Not an engine's any more (C5, C6):** webx-control serves these routes (`visitors.rs`, `forms.rs`, `captcha.rs`, `assist.rs`) and the
+public sites call it with `PUBLIC_CONTROL_URL`. The table stays as the contract webx-control keeps; an engine that still has its own
+copies switches them off with `WEBX_CONTROL_OWNS=1`. Before that: called with `PUBLIC_CMS_URL` (empty means switched off, see
 `public-site/lib/publicCms.ts`). All take `?tenant=<key>`, are anonymous and
 rate-limited per IP. WordPress tenants call their own routes through
 `PUBLIC_WORDPRESS_URL` under the same rule (`lib/publicCmsRule.mjs`).
@@ -210,6 +220,10 @@ HTTP status.
 | `media.list / update / remove` | `/api/media-meta` (tenant-scoped) | `/wp/v2/media?wtenant=` |
 | `auth.me / listRoles / listUsers / findUserByEmail / create / remove` | `/admin/users/me`, `/admin/roles`, `/admin/users` (create inactive, then activate with a temp password) | `/wp/v2/users` with application passwords |
 
+The `auth` calls serve only workspaces still on the engines' own sign-in (`legacy`, and `both`'s password way in): a workspace that
+signs in through webx-control keeps its people, roles and second factors there (C4 step 7), and a Rust workspace has no engine users
+at all (its adapter refuses them).
+
 Publishing semantics: a draft and a published version may exist at once;
 editing changes the draft; `publish` copies the draft to the published version,
 which is the only one the read API returns. `unpublish` removes the published
@@ -221,10 +235,12 @@ across entries of the same type, tenant and locale: `create` and `update` fail
 with 400 `ValidationError`, message `This attribute must be unique`, and
 `error.details.errors[]` of `{path: [field], message, name, value}` (Strapi's
 shape; null values are not compared). Every publish/unpublish must trigger a public-site
-rebuild (`webx-studio/lib/publicSiteBuild.ts`, or a webhook; see
-`docs/hosting-plan.md`).
+rebuild. Since C6 the trigger is the control plane's: Studio tells it (`POST /internal/rebuilds`, the service credential, with
+`WEBX_CONTROL_REBUILDS=1`) and it calls its build hook once things are quiet (`WEBX_REBUILD_HOOK`; webx-control's
+`src/rebuilds.rs`). An engine whose own editor saves outside Studio (WordPress's block editor) asks Studio, which passes it on.
+Before that: `webx-studio/lib/publicSiteBuild.ts` built the site itself (see `docs/hosting-plan.md`).
 
-Auth: Studio signs in against the engine (`/admin/login` for Strapi; MFA and
+Auth for a workspace still on the engines' own sign-in (`legacy`; section 8a is the way for the others): Studio signs in against the engine (`/admin/login` for Strapi; MFA and
 SSO are layered in Studio), keeps the token server-side, and sends
 `X-WebX-Governed` and `X-Internal-Secret` so the engine trusts governance's own
 audit writes and MFA exemption. The two travel as a pair: `X-WebX-Governed` alone
@@ -233,6 +249,33 @@ backstop audit row for it only when `X-Internal-Secret` matches its configured
 secret (Strapi: `WEBX_INTERNAL_SECRET`, compared in constant time); with no
 secret configured it audits every write.
 
+## 8a. Who a write is for (C4, decision D18)
+
+For a workspace that signs in through webx-control, nobody has an engine login. Studio calls the engine on a **service account**
+(the workspace's own from C4 step 10, kept in webx-control: Strapi `svc-<key>@<domain>`, WordPress `svc-<key>`, the Rust engine's
+per-tenant write token; or the shared scheduler account where a workspace has none) and names the person, or the background job's
+owner, in `X-WebX-Acting`: **webx-control's signed 60-second engine token**. Every engine checks it itself and holds the call to that
+person; none believes it from any other account.
+
+- **The token**: a JWT signed with EdDSA (Ed25519) under the key its `kid` names in webx-control's published key set
+  (`GET /.well-known/jwks.json`; keep it five minutes, fetch again for an unknown `kid` at most once a minute, keep it a day while
+  webx-control cannot be reached). Accept only the signature's one canonical base64url spelling, `iss` "webx-control", `aud`
+  "engine", `exp` and `nbf` with 30 seconds of leeway, and these claims: `sub` (the e-mail), `uid` (webx-control's id), `jti`,
+  `tid` (the workspace key, `[a-z0-9-]{2,32}`), `role` and `crole` (a string or null), `sa` (a boolean), and `sid` for a session or
+  `purpose: "job"` with `job`. Anything else: 403.
+- **The workspace** is `tid`, whatever the request says: reads, writes, uploads and the tenant a write sets. A workspace's own
+  service account acts only for its own workspace, and never without a token.
+- **The role** is `role`, from webx-control's catalogue (`GET /engine/roles`): admin and editor do everything; an author creates,
+  changes and deletes only what was made for them (recorded as the token's person when it is made) and publishes nothing; a viewer
+  reads; a super admin (`sa`) does everything in the workspace; a role the catalogue does not know does nothing.
+- **The custom role** is `crole`, whose permissions per content type come from webx-control (`GET /engine/tenants/<key>/custom-roles`,
+  with the engines' read-only credential): it only takes away; one webx-control does not have allows nothing.
+- **Nothing fails open**: a token, key set or custom role that cannot be checked is a refusal.
+
+Built: Strapi (`strapi-cms/src/utils/webx-token.ts`, `acting-rules.ts`, C4 step 8), WordPress (`wordpress/mu-plugins/webx-identity.php`,
+step 9) and the Rust engine (`rust-engine/src/acting.rs`, R3); each has a conformance test of these cases in CI. An engine that still
+has a `legacy` workspace keeps believing the old unsigned headers (Strapi) for that workspace only, until C4 step 11 retires them.
+
 ### Rust engine's write API
 
 The Rust engine (`rust-engine/`, started with `--db`) exposes the same
@@ -240,6 +283,8 @@ operations as `/write/<plural>[/<documentId>[/publish|unpublish]]` instead of
 Strapi's admin paths, with a per-tenant bearer token instead of an admin login;
 see `rust-engine/README.md`. An adapter for it maps the `CmsAdapter` calls above
 onto these, media included (`/write/_media`, an image's `width` and `height` are read from its header on upload; thumbnails are not generated, `thumbnailUrl` is the file); users are not in it (control plane, C2).
+With webx-control's link set it also needs `X-WebX-Acting` (section 8a) for its token's tenant on every `/write` call; Studio
+reaches a Rust workspace only that way (`WEBX_RUST_URL`, `WEBX_RUST_CHECKS_ACTING=1`).
 
 ## 9. Conformance
 

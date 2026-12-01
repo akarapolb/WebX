@@ -36,6 +36,8 @@
 //!                                                           the same; a change also needs the acting administrator's access token
 //!                                                           (X-WebX-Access-Token), see members.rs (step 7)
 //!   GET /engine/users/<email>, /engine/roles, /engine/tenants/<key>/custom-roles   WEBX_CONTROL_ENGINE_TOKEN (read-only)
+//!   GET /engine/field-policies (C3), GET /api/menu-items?tenant=<key> (C3, public: a workspace's published menu items)
+//!   POST|GET /internal/rebuilds (C6, the service token): the public sites' rebuild trigger, calling WEBX_REBUILD_HOOK (rebuilds.rs)
 //!   GET|PUT /admin/engines/<key>/credential, DELETE .../credential/<kind>   a workspace's own engine credential (C4 step 10,
 //!                                                           credentials.rs), the admin token; GET /internal/engines/<key>/credential/<kind>
 //!                                                           reads it for Studio with the broker credential (audited, limited)
@@ -63,6 +65,7 @@ mod search_stats;
 mod secrets;
 mod sessions;
 mod visitors;
+mod rebuilds;
 mod records;
 mod registry;
 
@@ -116,6 +119,9 @@ struct App {
     notify_to: Option<String>,
     /// the visitors' assistant: its models, and where a workspace's content is read from
     assist: Arc<assist::Settings>,
+    /// the public sites' rebuild trigger (C6, rebuilds.rs): the build hook, and what waits for it
+    rebuild_hook: Option<rebuilds::Hook>,
+    rebuilds: Mutex<rebuilds::State>,
 }
 type Shared = Arc<App>;
 
@@ -257,6 +263,24 @@ async fn public(State(app): State<Shared>, Path(what): Path<String>, RawQuery(ra
             }
         }
         _ => not_found(),
+    }
+}
+
+/// GET /api/menu-items?tenant=<key> (C3): a workspace's published menu items, for its public site's build (WEBX_CONTROL_HOLDS names
+/// menu-item there), in the order Strapi gave them (`order`, then made first). Public data: what a visitor sees in the site's
+/// navigation anyway. A key no workspace has is a 404 (decision D9).
+async fn menu_items(State(app): State<Shared>, RawQuery(raw): RawQuery) -> Response {
+    let conn = app.conn.lock().unwrap();
+    let key = match tenant_for(&conn, raw.as_deref()) { Ok(k) => k, Err(r) => return r };
+    let q = records::Query {
+        filters: vec![records::Filter { field: "tenantKey".into(), op: "eq".into(), value: key }, records::Filter { field: "publishedAt".into(), op: "notNull".into(), value: String::new() }],
+        sort: Some(("order".into(), false)),
+        page: 1,
+        page_size: 200,
+    };
+    match records::list(&conn, "menu-item", &q) {
+        Ok((rows, total)) => Json(json!({"data": rows, "meta": {"pagination": {"page": 1, "pageSize": 200, "pageCount": if total > 0 { 1 } else { 0 }, "total": total}}})).into_response(),
+        Err(m) => fail(m),
     }
 }
 
@@ -1030,6 +1054,15 @@ async fn engine(State(app): State<Shared>, method: Method, headers: HeaderMap, P
             Err(m) => fail(m),
         },
         ["roles"] => Json(json!({"data": roles::catalogue()})).into_response(),
+        // C3: the field policies (role x content type: hidden and read-only fields), which Strapi applies to every write once
+        // Studio keeps them here (WEBX_CONTROL_HOLDS=field-policy on both)
+        ["field-policies"] => {
+            let q = records::Query { filters: vec![], sort: Some(("id".into(), false)), page: 1, page_size: 500 };
+            match records::list(&conn, "field-policy", &q) {
+                Ok((rows, _)) => Json(json!({"data": rows})).into_response(),
+                Err(m) => fail(m),
+            }
+        }
         // how a workspace signs in, without anything else of its settings (C4 step 8): an engine believes who is acting in a
         // workspace that signs in through control only from control's signed token, and the old unsigned headers elsewhere
         ["tenants", key, "sign-in"] if identity::valid_tenant(key) => match sessions::policy(&conn, key) {
@@ -1045,6 +1078,30 @@ async fn engine(State(app): State<Shared>, method: Method, headers: HeaderMap, P
         }
         _ => not_found(),
     }
+}
+
+/// Waits for the rebuild requests to go quiet, calls the build hook, and goes on while more come in (C6, rebuilds.rs).
+fn plan_rebuild(app: Shared) {
+    tokio::spawn(async move {
+        let Some(debounce) = app.rebuild_hook.as_ref().map(|h| h.debounce_secs) else { return };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let now = now_secs();
+            let due = app.rebuilds.lock().unwrap().due(now, debounce);
+            match due {
+                None => return,
+                Some(false) => continue,
+                Some(true) => {}
+            }
+            let tenants = app.rebuilds.lock().unwrap().take(now);
+            let a = app.clone();
+            let result = tokio::task::spawn_blocking(move || rebuilds::call_hook(a.rebuild_hook.as_ref().expect("a hook"), &tenants)).await.unwrap_or_else(|e| e.to_string());
+            eprintln!("[webx-control] rebuild hook: {result}");
+            if !app.rebuilds.lock().unwrap().finished(result) {
+                return;
+            }
+        }
+    });
 }
 
 /// The list query of jobs and schedules: plain parameters (tenantKey, ownerEmail, runState, enabled, page, pageSize) and
@@ -1291,6 +1348,16 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
                 Err(r) => refused(r),
             }
         }
+        // C6 (rebuilds.rs): what a public site shows has changed; the control plane calls the build hook once things are quiet
+        ("POST", ["rebuilds"]) => {
+            let v: Value = if body.is_empty() { json!({}) } else { match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) } };
+            let tenant = v.get("tenantKey").and_then(Value::as_str);
+            if tenant.is_some_and(|t| !identity::valid_tenant(t)) { return bad("tenantKey is not a workspace key".into()); }
+            let plan = app.rebuilds.lock().unwrap().request(tenant, now_secs());
+            if plan && app.rebuild_hook.is_some() { plan_rebuild(app.clone()); }
+            (StatusCode::ACCEPTED, Json(json!({"data": app.rebuilds.lock().unwrap().to_json(app.rebuild_hook.is_some())}))).into_response()
+        }
+        ("GET", ["rebuilds"]) => Json(json!({"data": app.rebuilds.lock().unwrap().to_json(app.rebuild_hook.is_some())})).into_response(),
         ("POST", ["audit"]) => {
             let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
             match audit::create(&conn, v.get("data").unwrap_or(&v), &now_iso()) {
@@ -1741,7 +1808,7 @@ async fn main() {
     let pii_on = pii.is_some();
     let mailer = mailer::Mailer::from_env().unwrap_or_else(|e| panic!("{e}"));
     let mail_on = mailer.is_some();
-    let state: Shared = Arc::new(App { conn: Mutex::new(conn), admin: admin_hash, service: service_hash, served: Default::default(), keys, auth: auth_hash, engine: engine_hash, sessions: session_config, secrets, limiter: Default::default(), proxies: std::env::var("WEBX_TRUSTED_PROXIES").ok().filter(|v| !v.trim().is_empty()).map_or(1, |v| v.trim().parse().unwrap_or_else(|_| panic!("WEBX_TRUSTED_PROXIES must be a number (0 when no proxy is in front)"))), origins: visitors::allowed_origins(&std::env::var("WEBX_PUBLIC_SITE_ORIGINS").unwrap_or_default()), captchas: Default::default(), captcha_on: std::env::var("WEBX_CAPTCHA").map_or(true, |v| v != "off"), pii, notify_to: std::env::var("WEBX_COMPLAINT_NOTIFY_EMAIL").ok().filter(|t| !t.trim().is_empty()), assist: Arc::new(assist::Settings::from_env()) });
+    let state: Shared = Arc::new(App { conn: Mutex::new(conn), admin: admin_hash, service: service_hash, served: Default::default(), keys, auth: auth_hash, engine: engine_hash, sessions: session_config, secrets, limiter: Default::default(), proxies: std::env::var("WEBX_TRUSTED_PROXIES").ok().filter(|v| !v.trim().is_empty()).map_or(1, |v| v.trim().parse().unwrap_or_else(|_| panic!("WEBX_TRUSTED_PROXIES must be a number (0 when no proxy is in front)"))), origins: visitors::allowed_origins(&std::env::var("WEBX_PUBLIC_SITE_ORIGINS").unwrap_or_default()), captchas: Default::default(), captcha_on: std::env::var("WEBX_CAPTCHA").map_or(true, |v| v != "off"), pii, notify_to: std::env::var("WEBX_COMPLAINT_NOTIFY_EMAIL").ok().filter(|t| !t.trim().is_empty()), assist: Arc::new(assist::Settings::from_env()), rebuild_hook: rebuilds::hook_from_env(), rebuilds: Default::default() });
     let state_for_log = state.clone();
     {
         let k = &state.keys;
@@ -1759,6 +1826,7 @@ async fn main() {
     let app = Router::new()
         .route("/_health", get(|State(app): State<Shared>| async move { Json(json!({"ok": true, "service": "webx-control", "served": app.served.load(std::sync::atomic::Ordering::Relaxed)})) }))
         .route("/api/tenants/:what", get(public))
+        .route("/api/menu-items", get(menu_items))
         .route("/api/consent-logs", post(consent_log).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)))
         .route("/api/search-stats/log", post(search_stat_log).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)))
         .route("/api/captcha", get(captcha_issue))

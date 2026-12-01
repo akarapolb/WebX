@@ -615,9 +615,24 @@ export type NavMegaMenu = {
   featuredLabel?: string; featuredUrl?: string; groups: NavMegaGroup[];
 };
 export type NavItem = { label: string; url: string; openNewTab: boolean; order: number; megaMenu?: NavMegaMenu | null };
+// C3: once Studio keeps the menu items in the WebX control plane (WEBX_CONTROL_HOLDS names menu-item, the same value Studio has), the
+// build reads a tenant's published ones from there (webx-control's GET /api/menu-items, in the order and shape Strapi gave them).
+const MENUS_FROM_CONTROL = typeof window === "undefined" && (process.env.WEBX_CONTROL_URL || "") !== ""
+  && (process.env.WEBX_CONTROL_HOLDS || "").split(",").map((s) => s.trim()).includes("menu-item");
+async function controlMenuItems(tenant: string): Promise<any[] | null> {
+  const url = (process.env.WEBX_CONTROL_URL || "").replace(/\/$/, "") + "/api/menu-items?tenant=" + encodeURIComponent(tenant);
+  try {
+    const r = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!r.ok) { console.error("[cms] " + url + " -> HTTP " + r.status); return null; }
+    return ((await r.json())?.data ?? []) as any[];
+  } catch (e) {
+    console.error("[cms] " + url + " -> " + (e as Error).message);
+    return null;
+  }
+}
 export async function getNavItems(tenant: string, locale: Locale = "th"): Promise<NavItem[]> {
   // menu-item isn't localized (labelEn is a field), so always read it as th.
-  const rows = await get<any[]>("menu-items?sort=order:asc&pagination[pageSize]=50", tenant);
+  const rows = MENUS_FROM_CONTROL ? await controlMenuItems(tenant) : await get<any[]>("menu-items?sort=order:asc&pagination[pageSize]=50", tenant);
   return (rows || [])
     .filter((r) => !r.column)
     .map((r) => ({
