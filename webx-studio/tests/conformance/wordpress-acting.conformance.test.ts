@@ -198,8 +198,11 @@ describe("WordPress believes who is acting only from webx-control's signed token
     assert.equal((await wp("POST", "/wp/v2/wtenant", editor(), { name: `${prefix}`, slug: `${prefix}` })).status, 403, "a new workspace term");
     assert.equal((await wp("POST", "/wp/v2/settings", editor(), { title: "taken" })).status, 403, "the site's settings");
     assert.equal((await wp("GET", "/wp/v2/wtenant?per_page=100", editor())).status, 200, "the workspaces' terms are read");
-    const r = await create(editor(), `${prefix} revisions`);
-    assert.equal((await wp("GET", `/wp/v2/${TYPE}/${r.json.id}/revisions`, editor())).status, 403, "an entry's revisions");
+    // posts keep revisions (timeline events have no such route, and WordPress answers 404 before any plugin sees the call)
+    const post = await wp("POST", "/wp/v2/posts", editor(), { title: `${prefix} revisions`, status: "draft", wtenant: [terms[MAIN]] });
+    assert.equal(post.status, 201, JSON.stringify(post.json));
+    made.push({ type: "posts", id: post.json.id });
+    assert.equal((await wp("GET", `/wp/v2/posts/${post.json.id}/revisions`, editor())).status, 403, "an entry's revisions");
     // without a token the account is the scheduler's own, as before (step 10 scopes that)
     assert.equal((await wp("GET", "/wp/v2/users/me?context=edit")).status, 200);
   });
