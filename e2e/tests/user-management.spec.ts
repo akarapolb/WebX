@@ -52,6 +52,21 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
     // restriction. If this were still routing through activeAdapter() (the
     // Strapi session's own engine) instead of the tenant's own engine, this
     // would 500 instead of listing real WordPress users.
+    //
+    // The list for the workspace the page opens on is held back until after the pick: a late answer for the workspace
+    // picked before must not replace the picked one's list. Found in e2e-full-stack, where the first call to the route was
+    // the slower one (the dev server compiling it) and the page showed the first workspace's people, none, under a
+    // WordPress workspace's name.
+    let picked = "";
+    const held: Promise<unknown>[] = []; // each held-back list, once the page has it
+    await page.route("**/api/cms/auth/users?*", async (route) => {
+      const req = route.request();
+      if (req.method() === "GET" && !picked) {
+        held.push(req.response().catch(() => null));
+        await new Promise((r) => setTimeout(r, 3_000));
+      }
+      await route.continue().catch(() => {});
+    });
     await page.goto(WEBX_STUDIO + "/users");
     const picker = page.getByTestId("users-workspace-picker");
     await expect(picker).toBeVisible({ timeout: 10_000 });
@@ -61,8 +76,16 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
     const wpValue = await wpOption.getAttribute("value");
     expect(wpValue).toBeTruthy();
 
+    picked = wpValue!;
+    const pickedList = page.waitForResponse((r) => r.url().includes("/api/cms/auth/users?tenant=" + encodeURIComponent(picked)));
     await picker.selectOption(wpValue!);
+    const expected = ((await (await pickedList).json()) as any[]).map((u) => u.email).sort();
     await expect(page.getByTestId("user-row").first()).toBeVisible({ timeout: 10_000 });
+    await Promise.all(held);
+    await page.waitForTimeout(500); // time to render a held-back list, were it taken
+    const shown = await page.getByTestId("user-row").evaluateAll((rows) => rows.map((r) => r.getAttribute("data-email")).sort());
+    expect(held.length, "the list the page opened on was held back").toBeGreaterThan(0);
+    expect(shown, "the picked workspace's people, not the ones of the workspace the page opened on").toEqual(expected);
   });
 
   test("creating and removing a user round-trips through WordPress", async ({ page, request }) => {

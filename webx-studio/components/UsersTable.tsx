@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Icon from "./Icon";
 import { useLang } from "./LangProvider";
 import { useTenant } from "./TenantProvider";
@@ -39,27 +39,36 @@ export default function UsersTable() {
     fetch("/api/cms/tenants").then((r) => (r.ok ? r.json() : [])).then(setManageable).catch(() => {});
   }, []);
 
+  // Only the latest load may set the list: an answer for the workspace picked before (slower, e.g. the first call to a
+  // route the dev server still compiles) arriving after the one picked now would show that workspace's people under this
+  // one's name, and Remove acts on the workspace picked now (found by e2e-full-stack's user-management.spec.ts)
+  const loadSeq = useRef(0);
   async function load() {
     if (!pageTenant) return;
+    const seq = ++loadSeq.current;
     setLoading(true); setErr(""); setConfirmId(null);
     try {
-      setUsers(await cms.auth.listUsers(pageTenant));
+      const list = await cms.auth.listUsers(pageTenant);
+      if (seq === loadSeq.current) setUsers(list);
     } catch (e) {
+      if (seq !== loadSeq.current) return;
       if (e instanceof CmsError && e.status === 403) setErr(t("c.noPerm"));
       else if (e instanceof CmsError) setErr("Could not load users (HTTP " + e.status + ").");
       else setErr("Cannot reach the backend.");
-    } finally { setLoading(false); }
+    } finally { if (seq === loadSeq.current) setLoading(false); }
   }
 
   useEffect(() => {
+    let current = true; // the workspace's roles, likewise only while it is still the one picked
     load();
     if (pageTenant) {
-      fetch("/api/cms/roles?tenant=" + encodeURIComponent(pageTenant)).then((r) => (r.ok ? r.json() : [])).then((list) => setCustomRoles(Array.isArray(list) ? list : [])).catch(() => {});
+      fetch("/api/cms/roles?tenant=" + encodeURIComponent(pageTenant)).then((r) => (r.ok ? r.json() : [])).then((list) => { if (current) setCustomRoles(Array.isArray(list) ? list : []); }).catch(() => {});
       cms.auth.listRoles(pageTenant).then((rs) => {
         const ids = rs.map((r) => String(r.id)).filter((id) => ["admin", "editor", "author", "viewer"].includes(id));
-        if (ids.length) setBaseRoles(ids);
+        if (current && ids.length) setBaseRoles(ids);
       }).catch(() => {});
     }
+    return () => { current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageTenant]);
 
