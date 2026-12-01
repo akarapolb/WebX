@@ -51,6 +51,8 @@ npm run test:studio
 
 Logs into WebX Studio with the WordPress engine, opens a Mission Item (a Phase 10 ACF-backed content type), edits its numeric `Order` field, saves, then verifies the change via a direct WordPress REST fetch — and restores the original value afterward so re-runs stay idempotent.
 
+The WordPress user it signs in as (`WP_ADMIN_USER`, default `wpadmin`) must be on a WordPress workspace's roster, such as `orst-editor` with the e-mail `orst-editor@orst.local` that Strapi's seed lists for `orst`. Studio shows a WordPress session only its own workspace's content, and none to a user whose workspace does not resolve, which includes WordPress's own administrator. The Mission Items come from `wordpress/seed-about-content.mjs`.
+
 ## Suite 3 — user management + rebuild-now
 
 Needs `STRAPI_SCHEDULER_PASSWORD` (matches webx-studio's own `.env.local` — the seeded scheduler service account, a real Strapi super-admin) to log into WebX Studio's Strapi tab:

@@ -11,7 +11,13 @@ import { WEBX_STUDIO, WORDPRESS_URL, WP_ADMIN_USER, WP_ADMIN_APP_PASSWORD } from
 // Requires WP_ADMIN_APP_PASSWORD env var (a real WordPress user's
 // Application Password — Users -> Profile -> Application Passwords in
 // wp-admin). Skips with a clear message if not set, rather than failing
-// opaquely, since this credential can't be committed to the repo.
+// opaquely, since this credential can't be committed to the repo. That user
+// (WP_ADMIN_USER) must be on a WordPress workspace's roster, e.g. orst's
+// orst-editor@orst.local from Strapi's seed: Studio shows a WordPress
+// session only its own workspace's content, and nothing at all to one whose
+// workspace does not resolve (governance.ts, fail closed), which is what
+// WordPress's own administrator gets. CI's e2e-full-stack signs in as an
+// ORST editor.
 test.describe("WebX Studio round trip (WordPress engine)", () => {
   test.skip(!WP_ADMIN_APP_PASSWORD, "WP_ADMIN_APP_PASSWORD not set — see e2e/README.md");
 
@@ -37,9 +43,9 @@ test.describe("WebX Studio round trip (WordPress engine)", () => {
     // how many stale re-renders happen first.
     await page.getByText("Mission Item", { exact: true }).click();
     // The same seed content was deliberately reused for both tenants (real
-    // org, same real mission copy — see the Phase 10 plan), so this title
-    // matches 2 rows when the account can see both; either is a valid
-    // mission-item to round-trip through, so .first() is fine here.
+    // org, same real mission copy — see the Phase 10 plan and
+    // wordpress/seed-about-content.mjs); the account sees its own
+    // workspace's copy, and .first() keeps this valid if it ever sees both.
     const knownRow = page.locator("table tbody tr, [role=row]").filter({ hasText: "บริการทางวิชาการ" }).first();
     await expect(knownRow).toBeVisible({ timeout: 15_000 });
     await knownRow.click();

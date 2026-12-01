@@ -136,6 +136,7 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
   }
 
   test("creating and removing a user round-trips through Strapi", async ({ page, request }) => {
+    test.setTimeout(90_000); // up to 30 seconds more until Studio sees the plan raised below
     const originalPlan = await dgaPlan();
     await dgaPlan("pro");
     test.info().annotations.push({ type: "plan", description: `dga's plan raised from ${originalPlan ?? "none"} to pro for this test` });
@@ -160,8 +161,17 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
       await roleSelect.selectOption(roleValue!);
       await page.getByTestId("create-user-submit").click();
 
+      // Studio keeps the workspace list 30 seconds (governance.ts, refreshTenantCache): until it sees the plan raised above,
+      // the seat limit refuses (rightly, for "free") and the form says so; it is sent again until the plan is seen, as in
+      // identity-people.spec.ts. Found in e2e-full-stack, where the tests before this one had just filled that list.
       const pwEl = page.getByTestId("temp-password");
-      await expect(pwEl).toBeVisible({ timeout: 15_000 });
+      await expect.poll(async () => {
+        if (await pwEl.isVisible()) return "shown";
+        const said = (await page.locator(".scrim .badge.b-warn").first().textContent({ timeout: 1_000 }).catch(() => "")) || "";
+        if (/seat/i.test(said)) await page.getByTestId("create-user-submit").click();
+        else if (said) return said;
+        return "waiting";
+      }, { timeout: 60_000, intervals: [3_000] }).toBe("shown");
       const tempPassword = (await pwEl.textContent()) || "";
       expect(tempPassword.length).toBeGreaterThan(8);
       await page.getByTestId("temp-password-done").click();

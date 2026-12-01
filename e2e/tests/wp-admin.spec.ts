@@ -49,10 +49,16 @@ test.describe("WordPress admin direct edit", () => {
     // The classic editor's #content textarea holds the raw HTML source, but
     // WordPress hides it (display:none) whenever the "Visual" tab is active,
     // replacing it visually with a TinyMCE iframe — so it exists in the DOM
-    // but isn't fill()-able until "Text" mode is selected.
-    await page.locator("#content-html").click();
+    // but isn't fill()-able until "Text" (now "Code") mode is selected. A click
+    // on that tab before the editor has finished loading is lost (seen in CI's
+    // e2e-full-stack: "Visual" still pressed, the textarea still hidden), so it
+    // is clicked again until the textarea shows.
     const contentLocator = page.locator("#content");
-    await expect(contentLocator).toBeVisible({ timeout: 10_000 });
+    const codeMode = () => expect(async () => {
+      if (!(await contentLocator.isVisible())) await page.locator("#content-html").click();
+      await expect(contentLocator).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 20_000 });
+    await codeMode();
     const original = await contentLocator.inputValue();
     const marker = " [e2e-check]";
     await contentLocator.fill(original + marker);
@@ -74,7 +80,8 @@ test.describe("WordPress admin direct edit", () => {
 
     // Restore, so re-runs stay idempotent.
     await page.goto(WORDPRESS_URL + `/wp-admin/post.php?post=${postId}&action=edit`);
-    await page.locator("#content").fill(original);
+    await codeMode();
+    await contentLocator.fill(original);
     await page.getByRole("button", { name: "Update" }).first().click();
     await expect(page.locator(".notice-success, #message.updated")).toBeVisible({ timeout: 10_000 });
   });

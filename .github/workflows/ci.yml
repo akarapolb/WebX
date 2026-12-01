@@ -735,16 +735,23 @@ jobs:
           MFA_ENABLED: "false"
           WEBX_INTERNAL_SECRET: ci-internal-secret
         run: npx strapi develop > /tmp/strapi.log 2>&1 &
-      - name: Wait for wp-cli's bootstrap, then give the administrator it made (wpadmin) an application password
+      - name: Wait for wp-cli's bootstrap, then application passwords for the administrator it made (wpadmin) and an ORST editor
         run: |
           for i in $(seq 1 60); do
             if $WP_COMPOSE logs wp-cli 2>/dev/null | grep -q '\[wp-bootstrap\] done'; then break; fi
             if [ "$i" = 60 ]; then echo "the bootstrap did not finish"; $WP_COMPOSE logs --tail 80; exit 1; fi
             sleep 5
           done
-          pw=$($WP_COMPOSE exec -T -e WP_ALLOW_HTTP_APP_PASSWORDS=1 wp-cli wp --path=/var/www/html user application-password create wpadmin e2e --porcelain | tr -d '\r\n')
+          wp() { $WP_COMPOSE exec -T -e WP_ALLOW_HTTP_APP_PASSWORDS=1 wp-cli wp --path=/var/www/html "$@"; }
+          pw=$(wp user application-password create wpadmin e2e --porcelain | tr -d '\r\n')
           echo "::add-mask::$pw"
           echo "WP_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
+          # Studio shows a WordPress session only its own workspace's content, and the administrator is on no workspace's
+          # roster; Strapi's seed lists orst-editor@orst.local as ORST's, so the Studio round trip signs in as them
+          wp user create orst-editor orst-editor@orst.local --role=editor --user_pass="ci-wp-orst-${{ github.run_id }}"
+          pw=$(wp user application-password create orst-editor e2e --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_ORST_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
       - name: Wait for Strapi to finish booting and seeding
         run: |
           for i in $(seq 1 90); do
@@ -832,7 +839,7 @@ jobs:
           suite() { name=$1; shift; PLAYWRIGHT_HTML_OUTPUT_DIR="playwright-report/$name" npx playwright test --output "test-results/$name" "$@" || status=1; }
           suite public-site tests/public-site.spec.ts
           suite dgahub-a11y tests/dgahub-a11y.spec.ts
-          suite studio-roundtrip tests/studio-roundtrip.spec.ts
+          WP_ADMIN_USER=orst-editor WP_ADMIN_APP_PASSWORD="$WP_ORST_APP_PASSWORD" suite studio-roundtrip tests/studio-roundtrip.spec.ts
           suite wp-admin tests/wp-admin.spec.ts
           # last: "Rebuild now" replaces the public site's `out`, which the public-site suite reads
           suite user-management tests/user-management.spec.ts
