@@ -155,6 +155,7 @@ node wordpress/seed-orst-sources.mjs         # binds live-data sources (services
 node wordpress/seed-events.mjs               # sample event-calendar entries, both tenants
 node wordpress/seed-members.mjs              # sample Fellows/Associate Members directory, both tenants
 node wordpress/seed-royalsociety-documents.mjs  # RoyalSociety's ITA transparency documents
+node wordpress/seed-about-content.mjs           # the About pages' timeline, mission and bureaus (both tenants) and ORST's About narrative (needs the two layout scripts first)
 node wordpress/seed-event-calendar-blocks.mjs   # wires the event-calendar block into both tenants' pages (needs the two layout scripts + seed-events.mjs first)
 node wordpress/seed-member-directory-blocks.mjs # wires the member-directory block into both tenants' about pages (needs the two layout scripts + seed-members.mjs first)
 node wordpress/seed-en-content-blocks.mjs       # English-language block content (bilingual EN)

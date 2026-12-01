@@ -187,9 +187,6 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
   });
 
   test("Rebuild now forces a public-site rebuild", async ({ page }) => {
-    // the public site's build needs every tenant's content: on a freshly seeded Strapi there is no DGA hub, whose fixed /dgahub
-    // pages then render as errors and the build's own export check fails it (found in CI's e2e-studio-suites, 2026-12-01)
-    test.skip(process.env.E2E_SKIP_REBUILD === "1", "the public site's build needs a fully seeded environment (the DGA hub's content included)");
     test.setTimeout(180_000); // a real `next build` can run well past Playwright's default 30s
 
     await page.goto(WEBX_STUDIO + "/status");

@@ -155,16 +155,16 @@ guarantee the whole system makes: tenant A cannot read or write tenant B's
 data. That gap is exactly why real cross-tenant bugs shipped undetected
 (see `cross-tenant-isolation.spec.ts`'s own header comment for the list).
 
-**This is the one suite here that actually runs in CI** (`.github/workflows/
-ci.yml`'s `e2e-cross-tenant-isolation` job, on every push/PR, against a
-freshly-seeded throwaway Strapi + webx-studio pair — a same-day follow-up
-fix once the audit itself noticed the docs called suites like this "CI
-gates" when none of them were wired in at all). The other 6 suites below
-still need a live WordPress/Keycloak/real LLM key this project doesn't
-stand up per-PR, so they stay manual-only for now — run them yourself per
-this file before a release that touches those surfaces. (WordPress itself
-does run in CI since 2026-11-27, in the `conformance-wordpress` job, which
-shows how to stand it up there.)
+It runs in CI (`.github/workflows/ci.yml`'s `e2e-cross-tenant-isolation`
+job, on every push/PR, against a freshly-seeded throwaway Strapi +
+webx-studio pair — the first suite wired in, once a 2026-09-12 audit noticed
+the docs called suites like this "CI gates" when none of them ran). The
+others run in CI as well since 2026-12-01: suites 1–4 (user management's
+WordPress round trip and "Rebuild now" included) in `e2e-full-stack`,
+against WordPress seeded with ORST's and the Royal Society's content
+(DEPLOY.md's seed scripts) and the public site built and served from `out`
+on port 8095; suites 5 and 6 and MFA enforcement in `e2e-studio-suites`;
+the control-plane suites in `e2e-audit-control-plane` and `e2e-identity`.
 
 Logs in as both seeded demo-tenant editors (`dga-editor@dga.local`,
 `pea-editor@pea.local`) and confirms, through webx-studio's real governed

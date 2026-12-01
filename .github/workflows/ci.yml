@@ -68,6 +68,10 @@ jobs:
         run: npm ci
       - working-directory: public-site
         run: npx tsc --noEmit
+      # The unit tests under public-site/tests need no CMS, browser or build (blocks, the export check, the site kit, the hub's
+      # home without the hub's workspace, engine addresses, WordPress forms); nothing ran them before.
+      - working-directory: public-site
+        run: npm test
 
   # Both jobs below boot a real, freshly-seeded strapi-cms instance
   # (ephemeral sqlite DB, throwaway secrets — never a real deployment) rather
@@ -490,10 +494,9 @@ jobs:
           tail -n 50 /tmp/control.log
           $WP_COMPOSE logs --tail 60 wordpress
 
-  # The e2e suites that need only Strapi and Studio, which no job ran before (e2e/README.md suites 3, 5, 6 and the MFA one): user
-  # management and "Rebuild now", MFA enforcement, the agent's docked panel and workspace (a mocked backend), and the agent's real
-  # backend run against the mock model it starts on port 4010. The suites that need WordPress seeded with ORST's and the Royal
-  # Society's content and a built public site (public-site, dgahub-a11y, studio-roundtrip, wp-admin) are not here.
+  # The e2e suites that need only Strapi and Studio, which no job ran before (e2e/README.md suites 5, 6 and the MFA one): MFA
+  # enforcement, the agent's docked panel and workspace (a mocked backend), and the agent's real backend run against the mock
+  # model it starts on port 4010. User management (suite 3) runs in e2e-full-stack, which has the WordPress it also reaches.
   e2e-studio-suites:
     runs-on: ubuntu-latest
     steps:
@@ -559,17 +562,15 @@ jobs:
         run: npm ci
       - working-directory: e2e
         run: npx playwright install --with-deps chromium
-      - name: User management, MFA enforcement, the agent panel and the agent's real run
+      - name: MFA enforcement, the agent panel and the agent's real run
         working-directory: e2e
         env:
           STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
           DGA_EDITOR_PASSWORD: ci-dga-pw-${{ github.run_id }}
           PEA_EDITOR_PASSWORD: ci-pea-pw-${{ github.run_id }}
-          # "Rebuild now" builds the public site, which needs every tenant's content; a fresh seed has no DGA hub
-          E2E_SKIP_REBUILD: "1"
         run: |
           status=0
-          npx playwright test tests/user-management.spec.ts tests/mfa-enforcement.spec.ts || status=1
+          npx playwright test tests/mfa-enforcement.spec.ts || status=1
           npx playwright test tests/agent-panel.spec.ts || status=1
           npx playwright test tests/agent.spec.ts || status=1
           exit $status
@@ -694,10 +695,146 @@ jobs:
           $WP_COMPOSE logs --tail 120 wordpress wp-cli
           tail -n 60 /tmp/strapi.log
 
-  # NOT wired into CI, deliberately — this is the honest half of the same
-  # 2026-09-12 fix: the rest of e2e/'s suites (SSO/agent/wp-admin/user-
-  # management) need a live WordPress + Keycloak + a real LLM key, which is
-  # a much bigger, costlier multi-service stack to stand up per-PR than the
-  # one job above. Run manually per e2e/README.md until that's worth the
-  # investment — docs/TECHNICAL.md and eval/README.md have been corrected
-  # to only call the job above (and the eval job) actual CI gates.
+  # The e2e suites that need the whole stack, which no job ran before: the public site's rendering (public-site.spec.ts)
+  # against the built site served from `out`, as it ships; Studio's round trip into WordPress (studio-roundtrip.spec.ts);
+  # editing in wp-admin itself (wp-admin.spec.ts); and all of user management (user-management.spec.ts), its WordPress round
+  # trip and "Rebuild now" included. WordPress is stood up as conformance-wordpress does, then given ORST's and the Royal
+  # Society's content by wordpress/seed-*.mjs (DEPLOY.md, "WordPress engine — seeding real content"); Strapi is freshly
+  # seeded; the public site is built against both; Studio's dev server runs on 3000.
+  e2e-full-stack:
+    runs-on: ubuntu-latest
+    env:
+      WP_COMPOSE: docker compose -f docker-compose.wordpress.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start WordPress (MySQL, the WebX image, wp-cli running wordpress/bootstrap.sh)
+        env:
+          STRAPI_INTERNAL_SECRET: ci-internal-secret
+          WP_DEV_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
+        run: $WP_COMPOSE up -d --build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: strapi-cms/package-lock.json
+      - working-directory: strapi-cms
+        run: npm ci
+      - name: Boot a freshly-seeded Strapi (ephemeral secrets, throwaway DB)
+        working-directory: strapi-cms
+        env:
+          DATABASE_FILENAME: .tmp/ci.db
+          APP_KEYS: ci-key-a,ci-key-b
+          API_TOKEN_SALT: ci-api-token-salt
+          ADMIN_JWT_SECRET: ci-admin-jwt-secret
+          TRANSFER_TOKEN_SALT: ci-transfer-token-salt
+          JWT_SECRET: ci-jwt-secret
+          ENCRYPTION_KEY: ci-encryption-key
+          PII_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          MFA_ENABLED: "false"
+          WEBX_INTERNAL_SECRET: ci-internal-secret
+        run: npx strapi develop > /tmp/strapi.log 2>&1 &
+      - name: Wait for wp-cli's bootstrap, then give the administrator it made (wpadmin) an application password
+        run: |
+          for i in $(seq 1 60); do
+            if $WP_COMPOSE logs wp-cli 2>/dev/null | grep -q '\[wp-bootstrap\] done'; then break; fi
+            if [ "$i" = 60 ]; then echo "the bootstrap did not finish"; $WP_COMPOSE logs --tail 80; exit 1; fi
+            sleep 5
+          done
+          pw=$($WP_COMPOSE exec -T -e WP_ALLOW_HTTP_APP_PASSWORDS=1 wp-cli wp --path=/var/www/html user application-password create wpadmin e2e --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
+      - name: Wait for Strapi to finish booting and seeding
+        run: |
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:1337/api/tenants/keys > /dev/null; then echo "Strapi is up"; exit 0; fi
+            sleep 10
+          done
+          echo "Strapi did not become ready in time"; cat /tmp/strapi.log; exit 1
+      - name: ORST's and the Royal Society's content in WordPress, in DEPLOY.md's order
+        env:
+          WORDPRESS_URL: http://localhost:8081/wp-json
+          WORDPRESS_SCHEDULER_USERNAME: wpadmin
+          WORDPRESS_SCHEDULER_APP_PASSWORD: ${{ env.WP_APP_PASSWORD }}
+        run: |
+          for s in tenants orst-layout royalsociety-layout orst-sources events members royalsociety-documents about-content \
+                   event-calendar-blocks member-directory-blocks en-content-blocks public-forms; do
+            echo "::group::wordpress/seed-$s.mjs"
+            node "wordpress/seed-$s.mjs"
+            echo "::endgroup::"
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            webx-studio/package-lock.json
+            public-site/package-lock.json
+            e2e/package-lock.json
+      - working-directory: public-site
+        run: npm ci
+      - name: Build the public site against this Strapi and WordPress
+        working-directory: public-site
+        env:
+          STRAPI_URL: http://localhost:1337
+          WORDPRESS_URL: http://localhost:8081/wp-json
+        run: npm run build > /tmp/public-site-build.log 2>&1 || { tail -n 120 /tmp/public-site-build.log; exit 1; }
+      - working-directory: e2e
+        run: npm ci
+      - name: Serve the built site from out on port 8095, as it ships
+        working-directory: e2e
+        run: npx serve ../public-site/out -l 8095 > /tmp/serve.log 2>&1 &
+      - working-directory: webx-studio
+        run: npm ci
+      - name: Boot webx-studio against Strapi and WordPress
+        working-directory: webx-studio
+        env:
+          STRAPI_URL: http://localhost:1337
+          STRAPI_SCHEDULER_EMAIL: scheduler@webx.local
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          STRAPI_INTERNAL_SECRET: ci-internal-secret
+          WORDPRESS_URL: http://localhost:8081/wp-json
+          WORDPRESS_SCHEDULER_USERNAME: wpadmin
+          WORDPRESS_SCHEDULER_APP_PASSWORD: ${{ env.WP_APP_PASSWORD }}
+          WEBX_AUTH_RATE_MAX: "1000"
+          WEBX_API_RATE_MAX: "6000"
+          # only "Rebuild now" builds the public site: a rebuild after a test's save would replace `out` under the suites reading it
+          PUBLIC_SITE_AUTO_REBUILD: "off"
+        run: npm run dev > /tmp/webx-studio.log 2>&1 &
+      - name: Wait for webx-studio and the served site to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000/login > /dev/null && curl -sf http://localhost:8095/orst > /dev/null; then echo "both are up"; exit 0; fi
+            sleep 5
+          done
+          echo "webx-studio or the served site did not become ready in time"; cat /tmp/webx-studio.log /tmp/serve.log; exit 1
+      - working-directory: e2e
+        run: npx playwright install --with-deps chromium
+      - name: The public site, Studio's round trip into WordPress, wp-admin, and user management with "Rebuild now"
+        working-directory: e2e
+        env:
+          WP_ADMIN_USER: wpadmin
+          WP_ADMIN_APP_PASSWORD: ${{ env.WP_APP_PASSWORD }}
+          WP_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+        run: |
+          status=0
+          suite() { name=$1; shift; PLAYWRIGHT_HTML_OUTPUT_DIR="playwright-report/$name" npx playwright test --output "test-results/$name" "$@" || status=1; }
+          suite public-site tests/public-site.spec.ts
+          suite studio-roundtrip tests/studio-roundtrip.spec.ts
+          suite wp-admin tests/wp-admin.spec.ts
+          # last: "Rebuild now" replaces the public site's `out`, which the public-site suite reads
+          suite user-management tests/user-management.spec.ts
+          exit $status
+      - if: failure()
+        run: |
+          grep -vE '^ (GET|POST|PUT|DELETE|OPTIONS|HEAD) ' /tmp/webx-studio.log | tail -n 150
+          $WP_COMPOSE logs --tail 60 wordpress
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-full-stack-report
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          retention-days: 7
