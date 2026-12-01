@@ -160,11 +160,16 @@ job, on every push/PR, against a freshly-seeded throwaway Strapi +
 webx-studio pair — the first suite wired in, once a 2026-09-12 audit noticed
 the docs called suites like this "CI gates" when none of them ran). The
 others run in CI as well since 2026-12-01: suites 1–4 (user management's
-WordPress round trip and "Rebuild now" included) in `e2e-full-stack`,
-against WordPress seeded with ORST's and the Royal Society's content
-(DEPLOY.md's seed scripts) and the public site built and served from `out`
-on port 8095; suites 5 and 6 and MFA enforcement in `e2e-studio-suites`;
-the control-plane suites in `e2e-audit-control-plane` and `e2e-identity`.
+WordPress round trip and "Rebuild now" included) and `dgahub-a11y.spec.ts`
+in `e2e-full-stack`, against WordPress seeded with ORST's and the Royal
+Society's content (DEPLOY.md's seed scripts) and the public site built and
+served from `out` on port 8095; suites 5 and 6 and MFA enforcement in
+`e2e-studio-suites`; the control-plane suites in `e2e-audit-control-plane`
+and `e2e-identity`. DGA's own hub content lives in DGA-WebPublic, so in CI
+the hub template's pages are built from a stand-in with neutral content in
+the same shape (`support/seed-stand-in-hub.mjs`: every block type the
+template draws, Thai and English, an image, made-up indices); run the a11y
+suite against the real hub from DGA-WebPublic with `HUB_URL`.
 
 Logs in as both seeded demo-tenant editors (`dga-editor@dga.local`,
 `pea-editor@pea.local`) and confirms, through webx-studio's real governed

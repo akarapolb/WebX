@@ -695,12 +695,13 @@ jobs:
           $WP_COMPOSE logs --tail 120 wordpress wp-cli
           tail -n 60 /tmp/strapi.log
 
-  # The e2e suites that need the whole stack, which no job ran before: the public site's rendering (public-site.spec.ts)
-  # against the built site served from `out`, as it ships; Studio's round trip into WordPress (studio-roundtrip.spec.ts);
-  # editing in wp-admin itself (wp-admin.spec.ts); and all of user management (user-management.spec.ts), its WordPress round
-  # trip and "Rebuild now" included. WordPress is stood up as conformance-wordpress does, then given ORST's and the Royal
-  # Society's content by wordpress/seed-*.mjs (DEPLOY.md, "WordPress engine — seeding real content"); Strapi is freshly
-  # seeded; the public site is built against both; Studio's dev server runs on 3000.
+  # The e2e suites that need the whole stack, which no job ran before: the public site's rendering (public-site.spec.ts) and
+  # the DGA hub template's accessibility (dgahub-a11y.spec.ts) against the built site served from `out`, as it ships; Studio's
+  # round trip into WordPress (studio-roundtrip.spec.ts); editing in wp-admin itself (wp-admin.spec.ts); and all of user
+  # management (user-management.spec.ts), its WordPress round trip and "Rebuild now" included. WordPress is stood up as
+  # conformance-wordpress does, then given ORST's and the Royal Society's content by wordpress/seed-*.mjs (DEPLOY.md,
+  # "WordPress engine — seeding real content"); Strapi is freshly seeded, with a stand-in for the DGA hub
+  # (e2e/support/seed-stand-in-hub.mjs); the public site is built against both; Studio's dev server runs on 3000.
   e2e-full-stack:
     runs-on: ubuntu-latest
     env:
@@ -763,6 +764,14 @@ jobs:
             node "wordpress/seed-$s.mjs"
             echo "::endgroup::"
           done
+      # DGA's own hub content lives in DGA-WebPublic, not here: a stand-in with neutral content in the dgahub template's shape
+      # (every block type it draws, Thai and English, an image, made-up indices) gives the hub's pages something to build from
+      - name: A stand-in DGA hub in Strapi, for the hub template's pages
+        env:
+          STRAPI_URL: http://localhost:1337
+          STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          WEBX_INTERNAL_SECRET: ci-internal-secret
+        run: node e2e/support/seed-stand-in-hub.mjs
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -810,17 +819,19 @@ jobs:
           echo "webx-studio or the served site did not become ready in time"; cat /tmp/webx-studio.log /tmp/serve.log; exit 1
       - working-directory: e2e
         run: npx playwright install --with-deps chromium
-      - name: The public site, Studio's round trip into WordPress, wp-admin, and user management with "Rebuild now"
+      - name: The public site, the hub's accessibility, Studio's round trip into WordPress, wp-admin, and user management with "Rebuild now"
         working-directory: e2e
         env:
           WP_ADMIN_USER: wpadmin
           WP_ADMIN_APP_PASSWORD: ${{ env.WP_APP_PASSWORD }}
           WP_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
           STRAPI_SCHEDULER_PASSWORD: ci-scheduler-pw
+          HUB_URL: http://localhost:8095
         run: |
           status=0
           suite() { name=$1; shift; PLAYWRIGHT_HTML_OUTPUT_DIR="playwright-report/$name" npx playwright test --output "test-results/$name" "$@" || status=1; }
           suite public-site tests/public-site.spec.ts
+          suite dgahub-a11y tests/dgahub-a11y.spec.ts
           suite studio-roundtrip tests/studio-roundtrip.spec.ts
           suite wp-admin tests/wp-admin.spec.ts
           # last: "Rebuild now" replaces the public site's `out`, which the public-site suite reads
