@@ -54,14 +54,12 @@ test.describe("WebX Studio round trip (WordPress engine)", () => {
     const orderInput = page.getByTestId("field-order");
     await expect(orderInput).toBeVisible({ timeout: 10_000 });
     // Next dev mode runs React StrictMode, which double-invokes EntryEditor's
-    // fetch-on-mount effect — both calls resolve and each calls setFields(),
-    // so an edit typed between the first resolution and the second gets
-    // silently clobbered back to server truth (observed directly: fill()
-    // succeeds, "No changes to save" fires anyway seconds later). This is a
-    // dev-mode-only artifact (StrictMode doesn't double-invoke in production
-    // builds), not a real app bug — waiting for the network to go quiet
-    // before editing lets both fetches settle first.
-    await page.waitForLoadState("networkidle");
+    // fetch-on-mount effect; each load used to call setFields(), so an edit
+    // typed between the first and the second was put back to server truth
+    // (fill() succeeded, "No changes to save" anyway). A wait for the network
+    // to go quiet did not help: waitForLoadState("networkidle") returns at
+    // once on a page that reached it before. EntryEditor now takes only its
+    // latest load, so the fields appear once and stay as typed.
 
     const original = await orderInput.inputValue();
     const updated = String((Number(original) || 0) + 1);

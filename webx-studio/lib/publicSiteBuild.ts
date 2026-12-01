@@ -28,11 +28,19 @@ type BuildStatus = {
   lastError: string | null;
 };
 
-let building = false;
-let pendingRebuild = false;
-let debounceTimer: NodeJS.Timeout | null = null;
-let lastBuiltAt: string | null = null;
-let lastError: string | null = null;
+// One state for the whole process, on globalThis: `next dev` evaluates this module afresh when it compiles another route,
+// and a fresh copy believed no build was running, so the Status page showed "up to date" during a build and "Rebuild now"
+// started a second `next build` that deleted the running one's .next ("ENOENT ... pages-manifest.json"; found in CI's
+// e2e-full-stack, where the status route compiled after the rebuild route).
+type BuildState = {
+  building: boolean;
+  pendingRebuild: boolean;
+  debounceTimer: NodeJS.Timeout | null;
+  lastBuiltAt: string | null;
+  lastError: string | null;
+};
+const g = globalThis as typeof globalThis & { __webxPublicSiteBuild?: BuildState };
+const state: BuildState = (g.__webxPublicSiteBuild ??= { building: false, pendingRebuild: false, debounceTimer: null, lastBuiltAt: null, lastError: null });
 
 /** Schedule a rebuild — safe to call as often as you like; bursts collapse
  * into one build. Never awaited by callers: a debounce timer plus a build
@@ -64,29 +72,29 @@ export function requestPublicSiteRebuild(tenantKey?: string): void {
  * asks for when it names this Studio. */
 export function buildPublicSiteSoon(): void {
   if (!AUTO_REBUILD || !existsSync(PUBLIC_SITE_DIR)) return;
-  if (building) { pendingRebuild = true; return; }
-  if (debounceTimer) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => { debounceTimer = null; void runBuild(); }, DEBOUNCE_MS);
+  if (state.building) { state.pendingRebuild = true; return; }
+  if (state.debounceTimer) clearTimeout(state.debounceTimer);
+  state.debounceTimer = setTimeout(() => { state.debounceTimer = null; void runBuild(); }, DEBOUNCE_MS);
 }
 
 async function runBuild(): Promise<void> {
-  building = true;
+  state.building = true;
   try {
     await execBuild();
-    lastBuiltAt = new Date().toISOString();
-    lastError = null;
-    console.log(`[public-site] rebuilt successfully at ${lastBuiltAt}`);
+    state.lastBuiltAt = new Date().toISOString();
+    state.lastError = null;
+    console.log(`[public-site] rebuilt successfully at ${state.lastBuiltAt}`);
   } catch (e: any) {
-    lastError = e?.message || String(e);
-    console.error(`[public-site] rebuild failed: ${lastError}`);
+    state.lastError = e?.message || String(e);
+    console.error(`[public-site] rebuild failed: ${state.lastError}`);
   } finally {
-    building = false;
-    if (pendingRebuild) {
+    state.building = false;
+    if (state.pendingRebuild) {
       // Something published again while this build was running — its
       // content may not be in the build that just finished, so run once
       // more rather than debouncing again (things have already gone quiet
       // once; no need to wait another full DEBOUNCE_MS).
-      pendingRebuild = false;
+      state.pendingRebuild = false;
       void runBuild();
     }
   }
@@ -128,7 +136,7 @@ async function execBuild(): Promise<void> {
 }
 
 export function getPublicSiteBuildStatus(): BuildStatus {
-  return { building, lastBuiltAt, lastError };
+  return { building: state.building, lastBuiltAt: state.lastBuiltAt, lastError: state.lastError };
 }
 
 /** Explicit, on-demand rebuild — the Status page's "Rebuild now" button.
@@ -140,8 +148,8 @@ export function getPublicSiteBuildStatus(): BuildStatus {
  * queued, same as a second automatic trigger would. */
 export function forceRebuildNow(): { started: boolean; reason?: string } {
   if (!existsSync(PUBLIC_SITE_DIR)) return { started: false, reason: "public-site directory not found" };
-  if (building) { pendingRebuild = true; return { started: false, reason: "a build is already running — queued to run again after" }; }
-  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+  if (state.building) { state.pendingRebuild = true; return { started: false, reason: "a build is already running — queued to run again after" }; }
+  if (state.debounceTimer) { clearTimeout(state.debounceTimer); state.debounceTimer = null; }
   void runBuild();
   return { started: true };
 }

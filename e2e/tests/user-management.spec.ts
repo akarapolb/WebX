@@ -222,7 +222,11 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
   test("Rebuild now forces a public-site rebuild", async ({ page }) => {
     test.setTimeout(180_000); // a real `next build` can run well past Playwright's default 30s
 
+    // The page has hydrated and asked for the build's status (so the click below is not lost before hydration, and the
+    // dev server has compiled the status route before a build starts)
+    const statusAsked = page.waitForResponse((r) => r.url().includes("/api/cms/public-site/status"), { timeout: 30_000 });
     await page.goto(WEBX_STUDIO + "/status");
+    await statusAsked;
     const lastBuiltEl = page.getByTestId("public-site-last-built");
     await expect(lastBuiltEl).toBeVisible({ timeout: 10_000 });
     const before = await lastBuiltEl.getAttribute("data-last-built");

@@ -81,10 +81,20 @@ export default function EntryEditor({
   // Extracted from the mount effect below so the agent's own refresh handler
   // (registered via useAgentContext) can reload the same way after a real
   // write lands — see the "done.applied" handling in AgentProvider.
+  //
+  // Only the latest load sets anything: React's StrictMode (next dev) runs
+  // the mount effect twice, and the earlier load's fields showed first, so an
+  // edit typed then was silently put back by the later load ("No changes to
+  // save"; found by e2e-full-stack's studio-roundtrip.spec.ts). The same holds
+  // for a refresh started while another load is still on its way.
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+      const seq = ++loadSeq.current;
+      const stale = () => seq !== loadSeq.current;
       setLoading(true);
       try {
         const e: any = await cms.entries.get(uid, docId, locOpt);
+        if (stale()) return;
         const fs: Field[] = Object.keys(e)
           .filter((k) => !SYS.has(k) && (typeof e[k] === "string" || typeof e[k] === "number" || (RICH.has(k) && e[k] == null)))
           .slice(0, 12)
@@ -129,11 +139,11 @@ export default function EntryEditor({
         }
         try {
           const { data } = await cms.entries.list<any>("api::review.review", { pageSize: 1, sort: "updatedAt:DESC", filter: [{ field: "documentRef", op: "eq", value: docId }] });
-          setReview(data[0] || null);
+          if (!stale()) setReview(data[0] || null);
         } catch {}
         try {
           const { data } = await cms.entries.list<any>("api::release.release", { pageSize: 50, sort: "updatedAt:DESC", filter: [{ field: "state", op: "ne", value: "done" }] });
-          setReleases(data);
+          if (!stale()) setReleases(data);
         } catch {}
         try {
           const meU = await cms.auth.me();
@@ -142,14 +152,15 @@ export default function EntryEditor({
             const { data } = await cms.entries.list<any>("api::field-policy.field-policy", { pageSize: 100, filter: [{ field: "contentType", op: "eq", value: uid }] });
             const hid = new Set<string>(), ro = new Set<string>();
             data.forEach((p) => { if (myRoles.includes(p.role)) { (Array.isArray(p.hidden) ? p.hidden : []).forEach((f: string) => hid.add(f)); (Array.isArray(p.readonly) ? p.readonly : []).forEach((f: string) => ro.add(f)); } });
-            setFp({ hidden: hid, readonly: ro });
+            if (!stale()) setFp({ hidden: hid, readonly: ro });
           }
         } catch {}
       } catch (err) {
+        if (stale()) return;
         if (err instanceof CmsError) setMsg({ t: "Could not load entry (HTTP " + err.status + ")", ok: false });
         else setMsg({ t: "Cannot reach the backend.", ok: false });
       }
-      finally { setLoading(false); }
+      finally { if (!stale()) setLoading(false); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uid, docId, locale]);
 
