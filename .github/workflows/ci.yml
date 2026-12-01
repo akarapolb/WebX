@@ -275,12 +275,13 @@ jobs:
       - working-directory: webx-studio
         run: npm ci
       # C4 step 6: Studio's sign-in through webx-control from end to end, its route handlers in one process against the real
-      # binary built above (its own instance and port) and a mock sign-in provider (e2e/support/mock-oidc.mjs)
-      - name: Signing in through webx-control, on the real binary
+      # binary built above (its own instance and port) and a mock sign-in provider (e2e/support/mock-oidc.mjs); C4 step 7: the
+      # Users, SSO and Security screens of a workspace whose people webx-control keeps, the same way
+      - name: Signing in through webx-control, and its workspaces' people, on the real binary
         working-directory: webx-studio
         env:
           WEBX_CONTROL_BIN: ${{ github.workspace }}/webx-control/target/release/webx-control
-        run: node --import ./tests/setup/register.mjs --import tsx --test tests/identity-flow.test.ts
+        run: node --import ./tests/setup/register.mjs --import tsx --test tests/identity-flow.test.ts tests/identity-people.test.ts
       - name: Boot webx-studio with the audit log, records and job queue in the control plane
         working-directory: webx-studio
         env:
@@ -337,6 +338,8 @@ jobs:
           npx playwright test tests/agent-job-control-plane.spec.ts || status=1
           # last, and alone: it switches dga and pea to sign in through webx-control while it runs
           npx playwright test tests/identity-control-plane.spec.ts || status=1
+          # C4 step 7, alone after it: dga's people kept by webx-control, its Users and Security screens in a browser
+          npx playwright test tests/identity-people.spec.ts || status=1
           exit $status
       - if: failure()
         run: |

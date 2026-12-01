@@ -3,8 +3,9 @@
 Status: written 2026-11-25. Step 0 (fixes that change who can sign in nowhere) was built on 2026-11-25, and steps 1 and 2 (token v2, keys,
 credentials, sessions, in `webx-control` only, switched off, nothing calling them) on 2026-11-26, then steps 3 to 5 (workspace sign-in settings
 with `mode`, the role catalogue and the copy from Strapi; MFA in webx-control; Studio's engine calls behind one module), none of which changes who
-can sign in: every workspace is `legacy`. Step 6 (sign-in through webx-control beside the old session) was built on 2026-11-30, switched off and with every workspace `legacy`;
-steps 7 and up are not started. A Studio session switch is security-critical
+can sign in: every workspace is `legacy`. Step 6 (sign-in through webx-control beside the old session) was built on 2026-11-30, switched off and with every workspace `legacy`,
+and reviewed on 2026-12-01; step 7 (a switched workspace's people, roles, SSO and MFA requirement kept in webx-control) was built on 2026-12-01 on
+the user's go-ahead, still switched off; steps 8 and up are not started. A Studio session switch is security-critical
 (`docs/target-architecture.md`, Risks), so no step that changes who can sign in to Studio started before this plan was reviewed. The user
 answered the review on 2026-11-30: D16 to D23 (section 6) each take their recommendation, which is what steps 1 to 5 already follow, and the
 14 rules added while building those steps are confirmed (end of section 6). The user gave the go-ahead for step 6 the same day. D10 (users, roles and OIDC
@@ -631,6 +632,95 @@ the rest needed a workspace in `both` or `control`, which none was. All are fixe
 - Proof: e2e `user-management` and `mfa-enforcement` in control mode (create, list, remove, seat limit, a non-admin refused,
   an overdue user refused at the API); unit tests for the role matrix. Rollback: `mode=legacy`.
 
+**Step 7 status, 2026-12-01: built and tested; still switched off (`WEBX_CONTROL_IDENTITY` is `off` unless set), and every workspace
+is `legacy` until an operator switches one.** What was built, and where it differs from the list:
+- webx-control, `src/members.rs`, under `/internal/tenants/<key>/`: `GET settings` (how the workspace signs in, without the secret, in
+  any mode: Studio reads the mode there), `PUT settings`, `GET members`, `GET|PUT|DELETE members/<email>`. Reads take the broker
+  credential; a change also needs the access token of the person making it (`X-WebX-Access-Token`), and webx-control decides for itself
+  (D22): a good session of full scope in that workspace, of an admin there without a custom role, or of a super admin. Each change is an
+  audit row under that person's address, with their session (`member_added`, `member_changed`, `member_removed`,
+  `workspace_identity_saved`). A workspace still on `legacy` is refused (409): its engine keeps its people. **Beyond the list:** the
+  last administrator stays (`last_admin`); a change of someone's role or custom role ends their sessions in that workspace only (the
+  token names both), and taking them out does the same, leaving their account and their other workspaces; a name is set only for a
+  person made there. An administrator may change the provider (issuer, client, secret), whether the provider's own second factor
+  counts, making people on the spot, and the MFA requirement; the mode, whether unverified e-mails count, disabling or deleting a
+  person, super admins and identities stay the operator's. A new provider ends the sessions made with the old one, the
+  administrator's own included.
+- Studio, for a workspace in `both` or `control` (asked of webx-control each time, never cached; with the switch off every workspace
+  is legacy, as before): the Users screen lists webx-control's members with their roles there, adds people, changes a role (new: a
+  role picker on each row) and removes people, through webx-control. The roles offered are webx-control's `admin`, `editor` and
+  `author` (a custom role sits on `editor`), **not `viewer`**, which Strapi has no role for until step 8. The seat limit counts
+  webx-control's members. Strapi is kept in step: its roster, its custom-role assignments and, for someone new to Strapi, an engine
+  account with the role's equivalent (Editor, or Author), whose password is shown once in `both` (where the password sign-in stays)
+  and to nobody in `control`. An account that exists keeps its engine role, which is the person's in every workspace (the step-6 write
+  rule then gives the lower of the two). Removing someone takes them off the roster and the assignments, and their engine account
+  goes once no workspace lists them.
+- Custom roles: in such a workspace only its manager, signed in through webx-control, changes them; webx-control keeps a copy in its
+  `custom-role` records under the same document id (what the engines read from step 8); deleting one takes it from the people who had
+  it, in webx-control first.
+- SSO: the screen shows webx-control's provider and the workspace's own callback address to register (`/api/auth/sso/callback/<key>`),
+  never the secret, and saves to webx-control. Strapi's old SSO settings stay as they were, for a rollback, and the old SSO
+  (`ssoLogin`) refuses such a workspace as well: no shadow account or stored password is made for it.
+- Security: the MFA requirement is webx-control's, written to Strapi too from the same moment (so the password sign-in of `both` asks
+  for the same); it is not hidden for an SSO workspace (webx-control enforces it whatever the provider). A person signed in through
+  webx-control sets up, replaces and switches off their own second factor in webx-control from the Security screen (step 4's routes,
+  with their own token); confirming puts the session's new token in the cookie (whole and multi-factor); switching off takes a code,
+  never a password.
+- Who: for a session made by webx-control the custom role and whether the person manages the workspace are webx-control's
+  (`CurrentUser.customRole` and `manages`): the custom role's permissions, the agent policy's per-role override and who sees every job
+  and schedule follow them. **Differs:** the person's id and engine roles stay the engine account's, as in step 6, so field policies
+  keep matching Strapi's role names and jobs keep their owner ids. In `both` the same person signs in both ways, and what they own must
+  not change with the way in; the mapping to webx-control's ids belongs with step 8 (Strapi takes roles from webx-control) and step 11
+  (engine accounts retired). So existing jobs and schedules need no mapping here.
+- Background jobs: in such a workspace the owner must still be a member in webx-control (or a super admin), enabled, and for a job
+  that writes, an admin or editor there. When webx-control cannot be asked the slice stops (it is tried again); it never runs on the
+  engine's word alone.
+- A session from the engines' own sign-in may read such a workspace's screens and change nothing on them ("sign in with your
+  organisation's account"): webx-control records who made each change and checks them itself, and could not tell. So D22 applies to
+  every change in such a workspace, whichever way the person signed in. A legacy workspace keeps today's rule.
+- Sign-up is unchanged: it makes a `legacy` workspace.
+- With the switch on, a workspace's mode is asked of webx-control each time it matters, and when it cannot be asked the answer is a
+  503, never "legacy" (which would send a switched workspace's change to Strapi): the people, SSO and Security screens, a background
+  job's slice and the old SSO then wait for webx-control, a legacy workspace's included. With the switch off nothing asks it.
+
+Found while building, all fixed with a test:
+- *High, live before step 7, for everyone:* through the generic content route any member, a custom role's holder too, could rewrite
+  their own workspace's roster, custom-role assignments, SSO settings and the assistant's policy (`features.agent`,
+  `features.security`), on the scheduler's credential, past every check of those screens (the SSO issuer checks included). The route now
+  refuses changing them (403); a form saved back with them unchanged passes, and a `features` that leaves them out keeps them.
+- *High, live before step 7:* removing a person deleted the engine account whose id the browser sent once the given e-mail was on no
+  roster, so a workspace administrator could delete any account, a Super Admin's included. Only someone on the roster is removed now,
+  their account is found by their e-mail, and one with the engine's Super Admin role (or WordPress's administrator) is never deleted.
+- *Medium, live before step 7:* a workspace's own administrator could give the engine's Super Admin role (or WordPress's administrator)
+  to someone they added: an account that manages the engine itself, its API tokens included, outside every workspace. Refused, and not
+  offered, to a caller with a workspace.
+- *Medium, from step 6:* a session that may only set up a second factor (`enroll`) was stopped only by having no engine credential, and
+  what webx-control holds (form submissions, the audit log, now the members) does not go through the engine. Studio now refuses such a
+  session everything but the second-factor screens.
+- *Low:* a wrong code was passed on from webx-control as a 401, which a screen may take for "signed out"; it is a 400.
+
+Proof: webx-control `members.rs` (9 unit tests: adding, changing and removing; D22, and a session of another workspace; an `enroll`
+session; the last administrator; sessions ended there and nowhere else; what is checked; a legacy workspace; one person; the settings an
+administrator may and may not change), `tools/sessions-test.mjs` on the real binary (the credentials: without the person's token, with an
+editor's, with the service credential; adding, changing, the last administrator, removing, the audit rows, the settings and the mode),
+`cargo test` 236. Studio `tests/identity-people.test.ts` (14, on the real binary through Studio's route handlers, with a Strapi that
+remembers what was written: the list and roles; adding, with the Strapi account and roster; role and custom-role changes; D22 for an
+editor, an admin with a custom role and a password session; the seat limit; the last administrator; removing, with the account; the
+deletion by an id the browser sent; the generic route's governed fields; the SSO screen read and saved; the MFA requirement both ways; an
+`enroll` session refused, then enrolled, then switched off with a code; a job owner checked in webx-control; a new provider ending the
+administrator's own session), `npm test` 476. In CI, `e2e/tests/identity-people.spec.ts` in a browser against Strapi: the Users screen;
+someone added who then signs in with Strapi's own password sign-in on dga's roster; a role changed; someone who is not an administrator
+refused at the API; a removal that stops their password sign-in; a person past the grace period refused at the API until they set up a
+second factor on the Security screen.
+
+**Not done:** viewers from Studio (step 8); the engine role of an account that exists does not follow a role change (it is the person's in
+every workspace); making people on the spot is not offered on Studio's SSO screen (such a person would get no Strapi account and could do
+nothing until step 8), so it stays an operator's setting; WordPress workspaces (step 9); per-workspace credentials (step 10); asking for
+the second factor again before a sensitive change (`auth_time`). **Before a Strapi workspace goes to `both`** (the gate below): copy its
+people and factors (`tools/migrate-users.mjs`, `tools/migrate-mfa.mjs`), register its own callback address at its provider, add the
+privacy notice's line (R11), and tell its administrators that people, roles, SSO and the MFA requirement are then managed by signing in
+with the organisation's account.
+
 **Step 8 - Strapi verifies the acting token** (`strapi-cms/src/`).
 - New `utils/webx-token.ts` (Node crypto Ed25519 verify with a JWKS cache, the same call `tools/identity-test.mjs:53` uses).
   `sidx:168-178` takes tenant, role and custom role from a verified `X-WebX-Acting` token; the old headers work only while
@@ -674,8 +764,9 @@ the rest needed a workspace in `both` or `control`, which none was. All are fixe
 **Cutover gates.** A Strapi workspace may go to `both` after step 7 and to `control` after step 8; a WordPress workspace
 after step 9. First a test workspace on `both` with the mock IdP and a real Keycloak (manual), then DGA on `both`, then
 `control`. No workspace switches before the review of this plan and of steps 1, 2 and 6 has happened (the plan's review was answered on
-2026-11-30, steps 1 and 2 were reviewed with 3 to 5 on 2026-11-26; step 6 is reviewed once it is built). Before a workspace switches, the
-privacy notice for its staff says that sign-in rows in the audit log record the address a person signs in from (rule R11, section 6).
+2026-11-30, steps 1 and 2 were reviewed with 3 to 5 on 2026-11-26, step 6 on 2026-12-01). Step 7, which is what a workspace on `both` runs
+on, is best reviewed the same way before the first switch. Before a workspace switches, the privacy notice for its staff says that sign-in
+rows in the audit log record the address a person signs in from (rule R11, section 6), and the list at the end of step 7's status is done.
 
 ## 4. Threat model and checklist for the security review
 

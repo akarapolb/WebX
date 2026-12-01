@@ -364,7 +364,7 @@ describe("a request signed in through webx-control", () => {
     live("S15");
     await inRequest(cookie(mint(claims({ sid: "S15" }))), async () => {
       const me = await lib.gov.requireUser();
-      assert.deepEqual(me, { id: 41, email: "ann@dga.local", roles: ["Editor"], isSuperAdmin: false });
+      assert.deepEqual(me, { id: 41, email: "ann@dga.local", roles: ["Editor"], isSuperAdmin: false, customRole: null, manages: false }, "an editor: no custom role, manages nothing (D22, step 7)");
       assert.equal(await lib.gov.resolveRequestTenantKey(), "dga");
       assert.equal(await lib.gov.resolveRequestTenantKey("dga"), "dga");
       await assert.rejects(lib.gov.resolveRequestTenantKey("pea"), (e: any) => e.status === 403);
@@ -379,10 +379,12 @@ describe("a request signed in through webx-control", () => {
     });
   });
 
-  it("a session that may only set up a second factor has no roles and no engine credential", async () => {
+  it("a session that may only set up a second factor is nobody to the rest of Studio, and has no engine credential", async () => {
     live("S17", { scope: "enroll" });
     await inRequest(cookie(mint(claims({ sid: "S17", scope: "enroll" }))), async () => {
-      assert.deepEqual((await lib.gov.requireUser()).roles, []);
+      // C4 step 7: refused outright (what webx-control holds does not go through the engine, so a missing credential was not enough)
+      await assert.rejects(lib.gov.requireUser(), (e: any) => e.status === 403 && /second factor/.test(e.message));
+      await assert.rejects(lib.gov.governed.list("api::faq.faq"), (e: any) => e.status === 403);
       assert.equal(await lib.auth.engineAuth(), null);
     });
   });

@@ -32,6 +32,9 @@
 //!   GET /.well-known/jwks.json, GET /api/auth/me          public / with a token
 //!   POST /internal/token, POST /internal/sessions ..., POST /internal/engine-token, GET /internal/tenants/<key>/identity
 //!                                                           WEBX_CONTROL_AUTH_TOKEN (Studio's broker credential)
+//!   GET|PUT /internal/tenants/<key>/settings, GET /internal/tenants/<key>/members, GET|PUT|DELETE .../members/<email>
+//!                                                           the same; a change also needs the acting administrator's access token
+//!                                                           (X-WebX-Access-Token), see members.rs (step 7)
 //!   GET /engine/users/<email>, /engine/roles, /engine/tenants/<key>/custom-roles   WEBX_CONTROL_ENGINE_TOKEN (read-only)
 //!   webx-control keygen                                     prints 32 random bytes, base64: a WEBX_CONTROL_SIGNING_KEY or WEBX_CONTROL_SECRET_KEY
 
@@ -43,6 +46,7 @@ mod form_settings;
 mod forms;
 mod llm;
 mod mailer;
+mod members;
 mod mfa;
 mod outbox;
 mod pii;
@@ -192,6 +196,16 @@ async fn my_mfa(State(app): State<Shared>, method: Method, headers: HeaderMap, P
         Ok(j) => Json(json!({"data": j})).into_response(),
         Err(r) => refused(r),
     }
+}
+
+/// The access token of the person on whose behalf Studio changes a workspace's people or sign-in (step 7): sent next to the broker
+/// credential, so that neither alone is enough.
+fn person_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-webx-access-token").and_then(|v| v.to_str().ok()).map(str::trim).filter(|t| !t.is_empty())
+}
+
+fn person_missing() -> Response {
+    refused(sessions::Refusal::new(401, "unauthenticated", "a change needs the access token of the person making it (X-WebX-Access-Token)"))
 }
 
 /// A refusal from the session code, as the broker sees it: the usual error body, and the machine-readable reason in `details`.
@@ -1092,7 +1106,10 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
     // What makes a person's token or session needs the broker's own credential, never the service token's (which Strapi, the
     // workers and the tools also hold). Until WEBX_CONTROL_AUTH_TOKEN is set /internal/token takes the service token, as it
     // always did, and the session routes are off.
-    let identity_route = matches!(parts.as_slice(), ["token"] | ["engine-token"] | ["sessions", ..] | ["users", _, "revoke"] | ["tenants", _, "identity"]);
+    let identity_route = matches!(
+        parts.as_slice(),
+        ["token"] | ["engine-token"] | ["sessions", ..] | ["users", _, "revoke"] | ["tenants", _, "identity"] | ["tenants", _, "settings"] | ["tenants", _, "members", ..]
+    );
     let allowed = if identity_route && (app.auth.is_some() || parts[0] != "token") {
         check_token(app.auth, &headers, "the identity API is off: start with WEBX_CONTROL_AUTH_TOKEN set")
     } else {
@@ -1169,6 +1186,47 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
             Ok(None) => not_found(),
             Err(m) => error(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", &m),
         },
+        // a workspace's people and how it signs in, for Studio's Users, SSO and Security screens (step 7, members.rs): read with the
+        // broker credential alone; a change also carries the access token of the person making it (X-WebX-Access-Token), and that
+        // person must be the workspace's administrator
+        ("GET", ["tenants", key, "settings"]) => match members::settings(&conn, key) {
+            Ok(Some(j)) => Json(json!({"data": j})).into_response(),
+            Ok(None) => not_found(),
+            Err(m) => fail(m),
+        },
+        ("PUT", ["tenants", key, "settings"]) => {
+            let Some(t) = person_token(&headers) else { return person_missing() };
+            let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
+            match members::save_settings(&conn, &app.keys, app.secrets.as_ref(), t, key, &v, now_secs()) {
+                Ok(j) => Json(json!({"data": j})).into_response(),
+                Err(r) => refused(r),
+            }
+        }
+        ("GET", ["tenants", key, "members"]) => match members::list(&conn, key) {
+            Ok(l) => Json(json!({"data": l})).into_response(),
+            Err(r) => refused(r),
+        },
+        ("GET", ["tenants", key, "members", email]) => match members::one(&conn, key, email) {
+            Ok(Some(j)) => Json(json!({"data": j})).into_response(),
+            Ok(None) => not_found(),
+            Err(r) => refused(r),
+        },
+        ("PUT", ["tenants", key, "members", email]) => {
+            let Some(t) = person_token(&headers) else { return person_missing() };
+            let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
+            match members::save(&conn, &app.keys, t, key, email, &v, now_secs()) {
+                Ok((j, created)) => (if created { StatusCode::CREATED } else { StatusCode::OK }, Json(json!({"data": j}))).into_response(),
+                Err(r) => refused(r),
+            }
+        }
+        ("DELETE", ["tenants", key, "members", email]) => {
+            let Some(t) = person_token(&headers) else { return person_missing() };
+            match members::remove(&conn, &app.keys, t, key, email, now_secs()) {
+                Ok(true) => Json(json!({"data": null})).into_response(),
+                Ok(false) => not_found(),
+                Err(r) => refused(r),
+            }
+        }
         // sign a user out everywhere
         ("POST", ["users", email, "revoke"]) => match sessions::revoke_user(&conn, email, now_secs()) {
             Ok(Some(n)) => Json(json!({"data": {"revoked": n}})).into_response(),

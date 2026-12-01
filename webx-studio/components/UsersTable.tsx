@@ -20,6 +20,10 @@ export default function UsersTable() {
   const [showAdd, setShowAdd] = useState(false);
   const [confirmId, setConfirmId] = useState<any>(null);
   const [removingId, setRemovingId] = useState<any>(null);
+  // C4 step 7: where webx-control keeps the workspace's people, each row shows their role there and an administrator changes it here
+  const [customRoles, setCustomRoles] = useState<{ roleKey: string; name: string }[]>([]);
+  const [roleBusy, setRoleBusy] = useState<string | null>(null);
+  const viaControl = users.some((u) => u.controlRole !== undefined);
 
   // Keeps this page following the sidebar switcher by default, without
   // fighting a manual pick from the local workspace picker below (that one
@@ -47,8 +51,22 @@ export default function UsersTable() {
 
   useEffect(() => {
     load();
+    if (pageTenant) {
+      fetch("/api/cms/roles?tenant=" + encodeURIComponent(pageTenant)).then((r) => (r.ok ? r.json() : [])).then((list) => setCustomRoles(Array.isArray(list) ? list : [])).catch(() => {});
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageTenant]);
+
+  async function changeRole(u: AdminUser, value: string) {
+    const custom = value.startsWith("custom:") ? value.slice("custom:".length) : null;
+    setRoleBusy(u.email); setErr("");
+    try {
+      await cms.auth.setRole(pageTenant, u.email, { role: custom ? "editor" : value, customRole: custom });
+      await load();
+    } catch (e) {
+      setErr(e instanceof CmsError ? (e.message && !/^HTTP/.test(e.message) ? e.message : t("u.roleFail") + " (HTTP " + e.status + ")") : t("u.roleFail"));
+    } finally { setRoleBusy(null); }
+  }
 
   async function removeUser(u: AdminUser) {
     if (confirmId !== u.id) { setConfirmId(u.id); return; }
@@ -97,7 +115,18 @@ export default function UsersTable() {
                       <b>{[u.firstname, u.lastname].filter(Boolean).join(" ") || "—"}</b>
                       <div className="muted mono" style={{ fontSize: 11, marginTop: 3 }}>{u.email}</div>
                     </td>
-                    <td>{(u.roles ?? []).map((r) => <span key={r} className="badge b-acc" style={{ marginRight: 6 }}>{r}</span>)}</td>
+                    <td>{viaControl ? (
+                      <select data-testid="user-role" className="vb-sel" disabled={roleBusy === u.email}
+                        value={u.customRole ? "custom:" + u.customRole : u.controlRole || ""} onChange={(e) => changeRole(u, e.target.value)}>
+                        {["admin", "editor", "author"].map((r) => <option key={r} value={r}>{t("u.role." + r)}</option>)}
+                        {u.controlRole && !["admin", "editor", "author"].includes(u.controlRole) && !u.customRole && <option value={u.controlRole} disabled>{u.controlRole}</option>}
+                        {customRoles.length > 0 && (
+                          <optgroup label={t("nav.roles")}>
+                            {customRoles.map((r) => <option key={r.roleKey} value={"custom:" + r.roleKey}>{r.name}</option>)}
+                          </optgroup>
+                        )}
+                      </select>
+                    ) : (u.roles ?? []).map((r) => <span key={r} className="badge b-acc" style={{ marginRight: 6 }}>{r}</span>)}</td>
                     <td>{u.isActive
                       ? <span className="badge b-ok"><span className="dot" />{t("u.active")}</span>
                       : <span className="badge b-mut"><span className="dot" />{t("u.inactive")}</span>}</td>
@@ -120,7 +149,7 @@ export default function UsersTable() {
         </div>
       )}
 
-      <div className="notice"><Icon name="shield" /> {t("u.note")}</div>
+      <div className="notice"><Icon name="shield" /> {t(viaControl ? "u.noteControl" : "u.note")}</div>
 
       {showAdd && pageTenant && <AddUserModal tenantKey={pageTenant} onClose={() => setShowAdd(false)} onCreated={load} />}
     </>
@@ -137,7 +166,7 @@ function AddUserModal({ tenantKey, onClose, onCreated }: { tenantKey: string; on
   const [roleId, setRoleId] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [result, setResult] = useState<{ user: AdminUser; tempPassword: string } | null>(null);
+  const [result, setResult] = useState<{ user: AdminUser; tempPassword: string | null } | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -152,13 +181,13 @@ function AddUserModal({ tenantKey, onClose, onCreated }: { tenantKey: string; on
       const r = await cms.auth.create(tenantKey, { firstname: firstname.trim(), lastname: lastname.trim(), email: email.trim(), roleId });
       setResult(r);
     } catch (e) {
-      if (e instanceof CmsError) setErr(t("u.createFail") + " (HTTP " + e.status + ")");
+      if (e instanceof CmsError) setErr(e.message && !/^HTTP|failed$/.test(e.message) ? e.message : t("u.createFail") + " (HTTP " + e.status + ")");
       else setErr("Cannot reach the backend.");
     } finally { setBusy(false); }
   }
 
   function copyPassword() {
-    if (!result) return;
+    if (!result?.tempPassword) return;
     navigator.clipboard?.writeText(result.tempPassword).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
   }
 
@@ -208,8 +237,8 @@ function AddUserModal({ tenantKey, onClose, onCreated }: { tenantKey: string; on
         {result && (
           <>
             <h3 style={{ marginTop: 0 }}><Icon name="lock" /> {t("u.tempTitle")}</h3>
-            <p className="muted" style={{ marginTop: 0 }}>{t("u.tempSub")}</p>
-            <div className="mono" style={{
+            <p className="muted" style={{ marginTop: 0 }} data-testid={result.tempPassword ? undefined : "no-temp-password"}>{t(result.tempPassword ? "u.tempSub" : "u.noPassword")}</p>
+            {result.tempPassword && <div className="mono" style={{
               display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
               background: "var(--panel-2, rgba(255,255,255,0.06))", border: "1px solid var(--line, rgba(255,255,255,0.12))",
               borderRadius: 8, padding: "10px 12px", fontSize: 15, margin: "12px 0",
@@ -218,7 +247,7 @@ function AddUserModal({ tenantKey, onClose, onCreated }: { tenantKey: string; on
               <button className="btn btn--g" style={{ padding: "4px 10px" }} onClick={copyPassword}>
                 <Icon name={copied ? "check" : "copy"} /> {copied ? t("u.copied") : t("u.copy")}
               </button>
-            </div>
+            </div>}
             <div className="badge b-warn" style={{ display: "inline-flex", marginBottom: 16 }}>
               <span className="dot" />{result.user.email}
             </div>

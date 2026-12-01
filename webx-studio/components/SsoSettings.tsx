@@ -18,6 +18,10 @@ export default function SsoSettings() {
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ t: string; ok: boolean } | null>(null);
   const [copied, setCopied] = useState("");
+  // C4 step 7: a workspace that signs in through webx-control keeps its provider there (its mode is an operator's), and has its own
+  // callback address
+  const [control, setControl] = useState<{ mode: string; callbackPath: string } | null>(null);
+  const [acceptIdpMfa, setAcceptIdpMfa] = useState(false);
   const tenant = currentKey && currentKey !== "workspace" ? currentKey : "";
 
   useEffect(() => {
@@ -29,6 +33,8 @@ export default function SsoSettings() {
         if (j) {
           setEnabled(Boolean(j.enabled)); setIssuerUrl(j.issuerUrl || ""); setClientId(j.clientId || "");
           setHasSecret(Boolean(j.hasSecret));
+          setControl(j.managedBy === "control" ? { mode: j.mode, callbackPath: j.callbackPath } : null);
+          setAcceptIdpMfa(Boolean(j.acceptIdpMfa));
         }
       })
       .catch(() => {})
@@ -40,10 +46,13 @@ export default function SsoSettings() {
     try {
       const r = await fetch("/api/cms/sso?tenant=" + encodeURIComponent(tenant), {
         method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, issuerUrl, clientId, clientSecret: clientSecret || undefined }),
+        body: JSON.stringify(control
+          ? { enabled: true, issuerUrl, clientId, clientSecret: clientSecret || undefined, acceptIdpMfa }
+          : { enabled, issuerUrl, clientId, clientSecret: clientSecret || undefined }),
       });
       const j = await r.json().catch(() => ({}));
-      setMsg(r.ok ? { t: t("sso.saved"), ok: true } : { t: j.error || "Save failed", ok: false });
+      setMsg(r.ok ? { t: t(j?.endsSessions ? "sso.endsSessions" : "sso.saved"), ok: true } : { t: j.error || "Save failed", ok: false });
+      if (r.ok && j?.endsSessions) setTimeout(() => window.location.assign("/login?tenant=" + encodeURIComponent(tenant)), 2500);
       if (r.ok) { setClientSecret(""); if (clientSecret) setHasSecret(true); }
     } catch { setMsg({ t: "Cannot reach the backend.", ok: false }); }
     finally { setSaving(false); }
@@ -54,7 +63,7 @@ export default function SsoSettings() {
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const redirectUri = origin + "/api/auth/sso/callback";
+  const redirectUri = origin + (control ? control.callbackPath : "/api/auth/sso/callback");
   const loginLink = origin + "/login?tenant=" + encodeURIComponent(tenant);
 
   return (
@@ -74,9 +83,13 @@ export default function SsoSettings() {
         <div className="panel"><span className="muted">{t("sso.loading")}</span></div>
       ) : (
         <div className="panel" style={{ maxWidth: 520 }}>
-          <label style={{ display: "flex", alignItems: "center", gap: 9, cursor: "pointer", fontSize: 13.5, color: "var(--ink2)", marginBottom: 4 }}>
-            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t("sso.enabled")}
-          </label>
+          {control ? (
+            <p className="muted" style={{ marginTop: 0 }} data-testid="sso-control">{t("sso.control").replace("{mode}", control.mode)}</p>
+          ) : (
+            <label style={{ display: "flex", alignItems: "center", gap: 9, cursor: "pointer", fontSize: 13.5, color: "var(--ink2)", marginBottom: 4 }}>
+              <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t("sso.enabled")}
+            </label>
+          )}
 
           <label style={lbl}>{t("sso.issuer")}</label>
           <input className="rv-assignee" style={{ width: "100%" }} type="text" value={issuerUrl}
@@ -90,7 +103,13 @@ export default function SsoSettings() {
           <input className="rv-assignee" style={{ width: "100%" }} type="password" value={clientSecret}
             onChange={(e) => setClientSecret(e.target.value)} placeholder={hasSecret ? t("sso.clientSecretSaved") : "••••••••"} />
 
-          <label style={lbl}>{t("sso.redirectUri")}</label>
+          {control && (
+            <label style={{ display: "flex", alignItems: "center", gap: 9, cursor: "pointer", fontSize: 13, color: "var(--ink2)", marginTop: 12 }}>
+              <input type="checkbox" checked={acceptIdpMfa} onChange={(e) => setAcceptIdpMfa(e.target.checked)} data-testid="sso-accept-idp-mfa" /> {t("sso.acceptIdpMfa")}
+            </label>
+          )}
+
+          <label style={lbl}>{t(control ? "sso.redirectUriOwn" : "sso.redirectUri")}</label>
           <div className="mono" style={{
             display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
             background: "var(--panel-2, rgba(255,255,255,0.06))", border: "1px solid var(--line, rgba(255,255,255,0.12))",
@@ -120,7 +139,7 @@ export default function SsoSettings() {
         </div>
       )}
 
-      <div className="notice"><Icon name="shield" /> {t("sso.foot")}</div>
+      <div className="notice"><Icon name="shield" /> {t(control ? "sso.footControl" : "sso.foot")}</div>
     </>
   );
 }

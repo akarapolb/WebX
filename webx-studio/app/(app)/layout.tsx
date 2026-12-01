@@ -22,8 +22,10 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       : [{ key: cs.tenantKey, name: cs.tenantKey, plan: "Workspace", brand: {} }];
     const user = { email: cs.email, name: cs.name || cs.email };
     // "enroll": the workspace requires a second factor, its grace period is over and this person has none. webx-control already
-    // refuses this session everything else; the overlay says why.
-    const mfa = cs.scope === "enroll" ? { required: true, enrolled: false, deadline: null, overdue: true } : null;
+    // refuses this session everything else; the overlay says why, and the Security screen sets one up there (C4 step 7). Before the
+    // deadline the reminder comes from webx-control's own answer; if it cannot be asked, the scope alone decides.
+    const fallback = cs.scope === "enroll" ? { required: true, enrolled: false, deadline: null, overdue: true } : null;
+    const mfa = await mfaEnforcementStatus().catch(() => fallback);
     return (
       <TenantProvider tenants={tenants} engine="strapi" activeKey={cs.tenantKey} switchVia="control">
         <AgentProvider>

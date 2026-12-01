@@ -148,13 +148,13 @@ pub struct Refusal {
     pub message: String,
 }
 impl Refusal {
-    fn new(status: u16, reason: &'static str, message: &str) -> Refusal {
+    pub(crate) fn new(status: u16, reason: &'static str, message: &str) -> Refusal {
         Refusal { status, reason, message: message.to_string() }
     }
-    fn bad(message: &str) -> Refusal {
+    pub(crate) fn bad(message: &str) -> Refusal {
         Refusal::new(400, "bad_request", message)
     }
-    fn denied(reason: &'static str, message: &str) -> Refusal {
+    pub(crate) fn denied(reason: &'static str, message: &str) -> Refusal {
         Refusal::new(403, reason, message)
     }
     fn ended(reason: &'static str) -> Refusal {
@@ -191,7 +191,7 @@ fn random_b64(bytes: usize) -> String {
     B64.encode(b)
 }
 
-fn stamp(now: i64) -> String {
+pub(crate) fn stamp(now: i64) -> String {
     jobs::iso(now * 1000)
 }
 
@@ -210,7 +210,7 @@ fn audit_event(conn: &Connection, now: i64, action: &str, email: Option<&str>, t
 
 /// One row in the audit table, written in the caller's transaction: `entry` is what it is about (a session, a workspace, a user).
 #[allow(clippy::too_many_arguments)]
-fn audit_row(conn: &Connection, now: i64, action: &str, content_type: &str, entry: Option<&str>, email: Option<&str>, tenant: Option<&str>, actor: &str, detail: &str) -> Result<(), String> {
+pub(crate) fn audit_row(conn: &Connection, now: i64, action: &str, content_type: &str, entry: Option<&str>, email: Option<&str>, tenant: Option<&str>, actor: &str, detail: &str) -> Result<(), String> {
     let at = stamp(now);
     audit::create(conn, &json!({"action": action, "contentType": content_type, "entryId": entry, "adminEmail": email, "tenantKey": tenant, "actor": actor, "targetRef": detail, "at": at}), &at).map(|_| ())
 }
@@ -327,6 +327,11 @@ fn open_for_sessions(p: Option<Policy>) -> Result<Policy, (&'static str, &'stati
 /// and a client id. Returns true when the row was created. Going back to `legacy` ends every session in the workspace (a super admin's
 /// too); a new provider ends the sessions of the people tied to the old one.
 pub fn put_policy(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, body: &Value, now: i64) -> Result<bool, String> {
+    put_policy_as(conn, secrets, tenant, body, now, "admin")
+}
+
+/// `put_policy` with who did it on the record: "admin" for an operator, a workspace administrator's e-mail (step 7, members.rs).
+pub(crate) fn put_policy_as(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, body: &Value, now: i64, actor: &str) -> Result<bool, String> {
     if !identity::valid_tenant(tenant) {
         return Err(format!("tenantKey {tenant:?} is not valid"));
     }
@@ -416,9 +421,9 @@ pub fn put_policy(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, 
     .map_err(e)?;
     if let Some(b) = &before {
         if b.signs_in() && mode == "legacy" {
-            end_where(&tx, now, "tenant_key=?1", params![tenant], "workspace_legacy", "admin")?;
+            end_where(&tx, now, "tenant_key=?1", params![tenant], "workspace_legacy", actor)?;
         } else if let (Some(i), true) = (issuer, b.issuer.as_deref() != issuer) {
-            end_where(&tx, now, "tenant_key=?1 AND issuer<>?2 AND user_id IN (SELECT id FROM users WHERE super_admin=0)", params![tenant, i], "issuer_changed", "admin")?;
+            end_where(&tx, now, "tenant_key=?1 AND issuer<>?2 AND user_id IN (SELECT id FROM users WHERE super_admin=0)", params![tenant, i], "issuer_changed", actor)?;
         }
     }
     let detail = format!(
@@ -427,7 +432,7 @@ pub fn put_policy(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, 
         client_id.unwrap_or("-"),
         if allow_jit { jit_role.unwrap_or("-") } else { "off" },
     );
-    audit_row(&tx, now, "workspace_identity_saved", "webx::workspace-identity", Some(tenant), None, Some(tenant), "admin", &detail)?;
+    audit_row(&tx, now, "workspace_identity_saved", "webx::workspace-identity", Some(tenant), None, Some(tenant), actor, &detail)?;
     tx.commit().map_err(e)?;
     Ok(before.is_none())
 }
@@ -644,7 +649,7 @@ fn access_for(keys: &Keys, cfg: &Config, user: &User, s: &Session, now: i64) -> 
 
 /// End the sessions matching `filter` (an SQL condition on the `sessions` table, with `args` as ?1, ?2, ...) that are not yet over,
 /// writing a `revoke` row for each. Returns how many.
-fn end_where(conn: &Connection, now: i64, filter: &str, args: &[&dyn crate::db::ToSql], reason: &str, actor: &str) -> Result<usize, String> {
+pub(crate) fn end_where(conn: &Connection, now: i64, filter: &str, args: &[&dyn crate::db::ToSql], reason: &str, actor: &str) -> Result<usize, String> {
     let sql = format!("SELECT id, user_id, tenant_key FROM sessions WHERE revoked_at IS NULL AND ({filter})");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let rows = st.query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).map_err(e)?.collect::<Result<Vec<_>, _>>().map_err(e)?;
@@ -1147,6 +1152,18 @@ fn own_session(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<
     let s = session(conn, sid)?.ok_or_else(unauth)?;
     let user = identity::get_by_id(conn, s.user_id)?.ok_or_else(unauth)?;
     Ok((user, s))
+}
+
+/// Who is behind a Studio access token, for what a signed-in person does in webx-control through Studio (members.rs, step 7): the
+/// person as they are now, and their session's id, workspace and scope. Only a session's token, current (verify_access), and a session
+/// that is still good; 401 otherwise.
+pub(crate) fn person_of(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<(User, String, Option<String>, String), Refusal> {
+    let unauth = || Refusal::new(401, "unauthenticated", "a signed-in person's token is needed");
+    let claims = verify_access(conn, keys, token, now).map_err(|_| unauth())?;
+    let sid = claims["sid"].as_str().ok_or_else(unauth)?;
+    let s = session(conn, sid)?.ok_or_else(unauth)?;
+    let user = check_live(conn, &s, now).map_err(|_| unauth())?;
+    Ok((user, s.id, s.tenant, s.scope))
 }
 
 fn mfa_row(conn: &Connection, now: i64, action: &str, user: &User, tenant: Option<&str>, actor: &str, detail: &str) -> Result<(), String> {

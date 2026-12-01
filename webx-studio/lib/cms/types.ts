@@ -74,6 +74,12 @@ export type CurrentUser = {
   roles: string[];
   /** Matches Strapi's own super-admin check (role code first, name as fallback). */
   isSuperAdmin: boolean;
+  /** C4 step 7, for a workspace whose people webx-control keeps: the person's custom role there as webx-control says (null: none).
+   * Left out, it comes from the engine's tenant row (customRoleAssignments), as before. */
+  customRole?: string | null;
+  /** C4 step 7, the same: whether they may manage the workspace (D22: an admin without a custom role, or a super admin). Left out,
+   * the old rule applies (everyone without a custom role). */
+  manages?: boolean;
 };
 
 export type AdminUser = {
@@ -83,6 +89,11 @@ export type AdminUser = {
   email: string;
   isActive?: boolean;
   roles: string[];
+  /** C4 step 7, a member of a workspace whose people webx-control keeps: their role (admin, editor, author, viewer) and custom role
+   * there, and whether they have a second factor in webx-control. Absent for a workspace whose engine keeps its people. */
+  controlRole?: string | null;
+  customRole?: string | null;
+  mfaEnrolled?: boolean;
 };
 
 export type NewUserInput = {
@@ -135,8 +146,12 @@ export interface BrowserCmsAdapter extends Omit<CmsAdapter, "auth"> {
      * engine instead (the new-user modal's role dropdown). */
     listRoles(tenantKey?: string): Promise<{ id: any; name: string }[]>;
     listUsers(tenantKey: string): Promise<AdminUser[]>;
-    create(tenantKey: string, input: NewUserInput): Promise<{ user: AdminUser; tempPassword: string }>;
+    /** `tempPassword` is null when nobody is to sign in with one: a workspace that signs in only through webx-control (C4 step 7), or
+     * a person whose engine account was already there */
+    create(tenantKey: string, input: NewUserInput): Promise<{ user: AdminUser; tempPassword: string | null }>;
     remove(tenantKey: string, input: { id: any; email: string }): Promise<RemoveUserResult>;
+    /** C4 step 7: a member's role (admin, editor, author) and custom role, where webx-control keeps the workspace's people */
+    setRole(tenantKey: string, email: string, input: { role: string; customRole: string | null }): Promise<AdminUser>;
   };
 }
 

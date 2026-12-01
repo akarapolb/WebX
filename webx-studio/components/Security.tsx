@@ -18,6 +18,8 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
   const [code, setCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [disablePassword, setDisablePassword] = useState("");
+  // C4 step 7: a person signed in through webx-control keeps their second factor there, and switches it off with a code, never a password
+  const [viaControl, setViaControl] = useState(false);
   const [copied, setCopied] = useState(false);
   // Reminder when this workspace requires MFA and the caller hasn't enabled
   // it yet — same governance.ts call the app layout uses to decide whether
@@ -30,6 +32,7 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
       const r = await fetch("/api/cms/mfa/status");
       const j = await r.json();
       setStep(j.enabled ? "on" : "off");
+      setViaControl(j.via === "control");
       if (!j.enabled) {
         const rr = await fetch("/api/cms/security/status").then((res) => (res.ok ? res.json() : null)).catch(() => null);
         if (rr?.required) setRequired({ deadline: rr.deadline, overdue: rr.overdue });
@@ -73,11 +76,14 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
     setBusy(true); setErr("");
     try {
       const r = await fetch("/api/cms/mfa/disable", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: disablePassword }),
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(viaControl ? { code: disablePassword } : { password: disablePassword }),
       });
       const j = await r.json();
       if (!r.ok) { setErr(j.error || "Could not disable"); setBusy(false); return; }
       setDisablePassword(""); setStep("off");
+      // webx-control ended the person's other sessions and, where the workspace requires a factor, may have ended this one too
+      if (viaControl) window.location.reload();
     } catch { setErr("Cannot reach the server"); }
     setBusy(false);
   }
@@ -165,7 +171,7 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
             <span className="dot" />{t("sec.recoveryWarn")}
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button className="btn btn--p" onClick={() => { setStep("on"); onEnabled?.(); }} data-testid="mfa-recovery-done">{t("u.done")}</button>
+            <button className="btn btn--p" onClick={() => { setStep("on"); onEnabled?.(); if (viaControl) window.location.reload(); }} data-testid="mfa-recovery-done">{t("u.done")}</button>
           </div>
         </div>
       )}
@@ -175,11 +181,12 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
             <span className="badge b-ok"><span className="dot" />{t("sec.on")}</span>
           </div>
-          <p className="muted" style={{ marginTop: 0 }}>{t("sec.onDesc")}</p>
+          <p className="muted" style={{ marginTop: 0 }}>{t(viaControl ? "sec.onDescCode" : "sec.onDesc")}</p>
           <form onSubmit={disable}>
-            <label style={lbl}>{t("sec.disablePassword")}</label>
-            <input className="rv-assignee" style={{ width: "100%" }} type="password" required data-testid="mfa-disable-password"
-              value={disablePassword} onChange={(e) => setDisablePassword(e.target.value)} placeholder="••••••••" />
+            <label style={lbl}>{t(viaControl ? "sec.disableCode" : "sec.disablePassword")}</label>
+            <input className="rv-assignee" style={{ width: "100%" }} type={viaControl ? "text" : "password"} required data-testid="mfa-disable-password"
+              autoComplete={viaControl ? "one-time-code" : "current-password"}
+              value={disablePassword} onChange={(e) => setDisablePassword(e.target.value)} placeholder={viaControl ? "123456" : "••••••••"} />
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
               <button type="submit" className="btn btn--g" disabled={busy} data-testid="mfa-disable">{busy ? t("sec.disabling") : t("sec.disable")}</button>
             </div>

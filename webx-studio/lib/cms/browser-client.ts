@@ -140,7 +140,7 @@ export const browserAdapter: BrowserCmsAdapter = {
       if (!r.ok) throw await errorFrom(r);
       return (await json(r)) || [];
     },
-    async create(tenantKey: string, input: NewUserInput): Promise<{ user: AdminUser; tempPassword: string }> {
+    async create(tenantKey: string, input: NewUserInput): Promise<{ user: AdminUser; tempPassword: string | null }> {
       const r = await fetch(BASE + "/auth/users?tenant=" + encodeURIComponent(tenantKey), {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
       });
@@ -152,6 +152,14 @@ export const browserAdapter: BrowserCmsAdapter = {
       const r = await fetch(BASE + "/auth/users/" + encodeURIComponent(String(input.id)) + qs, { method: "DELETE" });
       if (!r.ok) throw await errorFrom(r);
       return (await json(r)) || { removed: true, accountDeleted: false };
+    },
+    async setRole(tenantKey: string, email: string, input: { role: string; customRole: string | null }): Promise<AdminUser> {
+      const qs = "?tenant=" + encodeURIComponent(tenantKey) + "&email=" + encodeURIComponent(email);
+      const r = await fetch(BASE + "/auth/users/" + encodeURIComponent(email) + qs, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+      });
+      if (!r.ok) throw await errorFrom(r);
+      return await json(r);
     },
   },
 };

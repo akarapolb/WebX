@@ -355,7 +355,7 @@ holding back its entry's publish) or release (a scheduled one would never run). 
 workspace's rows (`/api/tenants/keys`); one no workspace reaches (made before rows were stamped) is reported and left in Strapi, or filed under `--default-tenant`.
 `node tools/migrate-records-test.mjs` runs it against the real binary and a fake Strapi.
 
-## Identity (C4, steps 1 to 4)
+## Identity (C4, steps 1 to 4, and what Studio calls from steps 6 and 7)
 
 Decisions D10, D11, D20 and D22; the plan is `../docs/c4-identity-plan.md`. webx-control holds **users** and their **memberships**
 (workspace, base role, custom role), **how each workspace signs in**, people's **second factor**, the **sessions** of the people signed
@@ -370,7 +370,7 @@ and with the credentials below unset every route behaves as it did before.
 |---|---|---|
 | `WEBX_CONTROL_ADMIN_TOKEN` | operators | `/admin/*` |
 | `WEBX_CONTROL_SERVICE_TOKEN` | Studio, Strapi's dashboards, the workers, the tools | the rest of `/internal/*` (audit, records, forms, jobs, ...) |
-| `WEBX_CONTROL_AUTH_TOKEN` (the broker credential) | Studio only | `/internal/token`, `/internal/sessions...`, `/internal/engine-token`, `/internal/users/<email>/revoke`, `/internal/tenants/<key>/identity` |
+| `WEBX_CONTROL_AUTH_TOKEN` (the broker credential) | Studio only | `/internal/token`, `/internal/sessions...`, `/internal/engine-token`, `/internal/users/<email>/revoke`, `/internal/tenants/<key>/identity`, and (step 7) `/internal/tenants/<key>/settings` and `/members...`, where a change also needs the acting person's own access token |
 | `WEBX_CONTROL_ENGINE_TOKEN` | the engines | `GET /engine/*`, read-only |
 
 The service token is held in many places and can read personal data, so it must not also be the key that makes anyone's session: once
@@ -404,6 +404,30 @@ spaces at either end (HTTP drops them from a header, so they cannot be part of o
 | `DELETE /internal/sessions/<id>` | logout (idempotent) |
 | `POST /internal/users/<email>/revoke` | sign a user out everywhere |
 | `POST /internal/engine-token` body `{sessionId, tenantKey?}` or `{purpose: "job", jobId, ownerEmail?, tenantKey?}` | the 60-second token (`aud` `engine`) an engine verifies: it names the person, the one workspace and the role. Needs a live session whose active workspace is the one named, or a job stored in the queue here that a worker is running now (`running`, its lease not run out): the token is made out to **the stored job's owner and workspace**, never to ones the request names (named ones have to be the same: `job_mismatch`), and the owner must still be enabled, a member, and not overdue with the workspace's second factor. Refusals: `job_unknown`, `job_mismatch`, `job_not_running`, `owner_revoked`, `owner_mfa_required`, `workspace_not_configured`, `workspace_legacy`. The job is written to the audit table, refusals too |
+
+### A workspace's own administrators (step 7, `src/members.rs`; broker credential)
+
+Once a workspace signs in through control (`both` or `control`), its people, their roles, its provider and its MFA requirement are kept
+here, and Studio's Users, SSO and Security screens read and write them through these routes. Reads take the broker credential alone (Studio
+decides who may see a screen); **a change also carries the access token of the person making it** in `X-WebX-Access-Token`, so that neither
+the credential nor a person's token alone is enough, and control decides for itself whether that person may (D22): a good session of full
+scope in that very workspace, of an admin there without a custom role, or of a super admin. Each change is a row in the audit table under
+that person's address, with their session. A `legacy` workspace is refused (409 `workspace_legacy`): its engine keeps its people.
+
+| Call | Meaning |
+|---|---|
+| `GET /internal/tenants/<key>/settings` | how the workspace signs in, as the operator's view shows it (the client secret only as `hasClientSecret`), in any mode: Studio reads the mode here to know where a workspace's people are kept. 404 with no settings (that is `legacy`) |
+| `PUT /internal/tenants/<key>/settings` body any of `{issuer, clientId, clientSecret, allowJit, jitRole, mfaRequired, acceptIdpMfa}` | an administrator changes how the workspace signs in; what is left out stays as it is, and the operator's checks apply (`PUT /admin/tenants/<key>/identity`). `mode`, `requireVerifiedEmail` and `mfaRequiredAt` stay the operator's (400). A new provider ends the sessions made with the old one, the administrator's own included. 200 with the settings |
+| `GET /internal/tenants/<key>/members` | `[{email, name, role, customRole, disabled, superAdmin, mfaEnrolled}]`, by e-mail |
+| `GET /internal/tenants/<key>/members/<email>` | one of them, or a super admin (who may act in every workspace); 404 for anyone else. Studio asks before each slice of a background job |
+| `PUT /internal/tenants/<key>/members/<email>` body `{role, customRole?, name?}` | add a person (201 when control made them) or change their role there (200). `customRole` left out keeps theirs, `null` takes it away; `name` is used only for a person made here. A change of role or custom role ends their sessions in this workspace, and only here. Disabling, super admins and identities are the operator's (400) |
+| `DELETE /internal/tenants/<key>/members/<email>` | take them out of the workspace: their sessions here end, their account and other workspaces stay. 404 when they are not a member |
+
+Refusals carry `error.details.reason`: `unauthenticated` (no token, or not a live session's), `mfa_enrolment_required` (an `enroll`
+session), `other_workspace` (a session in another workspace), `not_an_administrator`, `last_admin` (409: the workspace would have no
+enabled admin without a custom role left; an operator can still do it), `workspace_legacy`, `workspace_not_configured`, `bad_request`.
+Audit rows: `member_added`, `member_changed`, `member_saved` (content type `webx::membership`) and `workspace_identity_saved` with the
+administrator as actor.
 
 Sessions end after `--session-idle` seconds without a refresh and `--session-max` seconds in all, and at once on logout, on a user's
 disabling or deletion, on a membership, role or custom role being changed or taken away, on a changed sign-in identity or workspace

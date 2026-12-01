@@ -204,6 +204,43 @@ export async function callerDetails(): Promise<{ ip: string | null; userAgent: s
   return { ip: ip && ip !== "unknown" ? ip.slice(0, 64) : null, userAgent: (h.get("user-agent") || "").slice(0, 200) || null };
 }
 
+// ---------------------------------------------------------------- step 7: workspaces whose people webx-control keeps
+
+/** How a workspace signs in, as webx-control says: "legacy" when the switch is off here or webx-control has no settings for it. Asked
+ * each time (C4 step 7): it decides whether a workspace's people and sign-in are changed in webx-control or in the engine, and a stale
+ * answer would send a change to the wrong one. 503 when webx-control cannot be asked. */
+export async function workspaceMode(tenantKey: string): Promise<"legacy" | "both" | "control"> {
+  const w = identity();
+  if (!w) return "legacy";
+  let s;
+  try { s = await w.broker.settings(tenantKey); } catch { throw new CmsError("The sign-in service cannot be reached.", 503); }
+  return s?.mode === "both" || s?.mode === "control" ? s.mode : "legacy";
+}
+
+/** A refusal from webx-control as Studio's API answers it: the same status, with webx-control's own words (members.rs writes them for
+ * whoever reads the screen); a 503 when it cannot be reached, a 502 for anything else it answers. */
+export function asCmsError(e: unknown): unknown {
+  if (!(e instanceof BrokerError)) return e;
+  // a wrong code is the person's typo, not a session that ended: never a 401 to a screen that would take it for "signed out"
+  if (e.reason === "mfa_invalid") return new CmsError("Incorrect code — check your authenticator app and try again", 400);
+  const status = [400, 401, 403, 404, 409, 429, 503].includes(e.status) ? e.status : 502;
+  return new CmsError(e.message, status);
+}
+
+/** A broker call, its refusals as CmsErrors. */
+export async function viaBroker<T>(fn: (broker: Broker) => Promise<T>): Promise<T> {
+  const w = identity();
+  if (!w) throw new CmsError("Signing in through webx-control is switched off here.", 409);
+  try { return await fn(w.broker); } catch (e) { throw asCmsError(e); }
+}
+
+/** After the session's second factor changed, webx-control gives a new access token for it (sessions.rs mfa_confirm, mfa_disable): it
+ * takes the old one's place in the cookie, and what is cached about the session is dropped, so the next request asks again. */
+export async function replaceAccessToken(sid: string, accessToken: string): Promise<void> {
+  (await cookies()).set(CONTROL_ACCESS_COOKIE, accessToken, { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge: 24 * 3600 });
+  identity()?.status.forget(sid);
+}
+
 /** A same-origin path to go to after signing in, or the dashboard: never another site. Checked on the path as resolved, which is
  * what the redirect is built from: "/.//evil.example" resolves to the path "//evil.example", which a redirect would read as
  * another host (found in the C4 step 6 review). */

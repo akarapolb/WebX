@@ -2,7 +2,8 @@
 // C4 step 2, sessions: the real webx-control binary, over HTTP. Sign-in decisions (the workspace's own provider, a verified
 // e-mail, who may be made on the spot, a second subject for a linked e-mail, super admins), refresh rotation with its grace and
 // its theft rule, ending sessions (logout, disabling, taking a workspace away, deleting, changing a provider), the 60-second
-// engine token, the separate credentials, a restart, and a signing-key rotation. Tokens are checked the way an engine would:
+// engine token, the separate credentials, a restart, a signing-key rotation, and (step 7) a workspace's administrator managing its
+// people and how it signs in through the broker. Tokens are checked the way an engine would:
 // with Node's own crypto and the keys from /.well-known/jwks.json, chosen by `kid`.
 //
 //   node tools/sessions-test.mjs [--port 1405]
@@ -302,6 +303,41 @@ try {
   const rev = await call("POST", "/internal/users/ann@example.org/revoke", AUTH);
   check("sign out everywhere ends them all", rev.status === 200 && rev.json.data.revoked === 2 && (await status(e1.sessionId)).json.data.active === false && (await status(e2.sessionId)).json.data.active === false);
   check("an unknown user is a 404", (await call("POST", "/internal/users/nobody@example.org/revoke", AUTH)).status === 404);
+
+  // ---- step 7: a workspace's administrator manages its people and how it signs in, through Studio (the broker credential plus the
+  // administrator's own access token; webx-control decides who is one, D22)
+  const asPerson = async (method, path, accessToken, body) => {
+    const r = await fetch(BASE + path, { method, headers: { authorization: `Bearer ${AUTH}`, ...(accessToken ? { "x-webx-access-token": accessToken } : {}), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    let j = null; try { j = await r.json(); } catch {}
+    return { status: r.status, json: j };
+  };
+  await putUser("lea@example.org", { name: "Lea", memberships: [{ tenantKey: "dga", role: "admin" }] });
+  await putUser("ann@example.org", ANN());
+  const lea = (await signIn({ subject: "sub-lea", email: "lea@example.org" })).json.data.accessToken;
+  const annTok = (await signIn({ subject: "sub-ann-2" })).json.data.accessToken;
+  const dgaSettings = await call("GET", "/internal/tenants/dga/settings", AUTH);
+  check("the broker reads a workspace's settings, never its secret", dgaSettings.status === 200 && dgaSettings.json.data.mode === "both" && !("clientSecret" in dgaSettings.json.data) && (await call("GET", "/internal/tenants/dga/settings", SERVICE)).status === 401);
+  const people = await call("GET", "/internal/tenants/dga/members", AUTH);
+  check("and its members", people.status === 200 && people.json.data.some((m) => m.email === "lea@example.org" && m.role === "admin") && people.json.data.some((m) => m.email === "ann@example.org" && m.role === "editor"));
+  check("a change without the person's own token is refused", reason(await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", null, { role: "author" })) === "unauthenticated");
+  check("an editor's token does not make a change", reason(await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", annTok, { role: "author" })) === "not_an_administrator");
+  check("nor does the service credential, whatever token it carries", (await fetch(BASE + "/internal/tenants/dga/members/kim@example.org", { method: "PUT", headers: { authorization: `Bearer ${SERVICE}`, "x-webx-access-token": lea, "content-type": "application/json" }, body: JSON.stringify({ role: "author" }) })).status === 401);
+  const added = await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", lea, { role: "author", name: "Kim" });
+  check("the administrator adds someone: 201", added.status === 201 && added.json.data.role === "author" && added.json.data.name === "Kim");
+  check("changes their role: 200", (await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", lea, { role: "editor" })).json.data.role === "editor");
+  // root is dga's other admin (and a super admin): with him an editor there, lea is the last administrator
+  check("makes another admin an editor", (await asPerson("PUT", "/internal/tenants/dga/members/root@example.org", lea, { role: "editor" })).json.data.role === "editor");
+  check("and cannot step down as the last administrator", reason(await asPerson("PUT", "/internal/tenants/dga/members/lea@example.org", lea, { role: "editor" })) === "last_admin");
+  await asPerson("PUT", "/internal/tenants/dga/members/root@example.org", lea, { role: "admin" });
+  check("takes someone out: 200, then 404", (await asPerson("DELETE", "/internal/tenants/dga/members/kim@example.org", lea)).status === 200 && (await asPerson("DELETE", "/internal/tenants/dga/members/kim@example.org", lea)).status === 404);
+  check("the account stays, with no workspace", (await call("GET", "/admin/users/kim@example.org", ADMIN)).json.data.memberships.length === 0);
+  check("each change is in the audit table under the administrator's address", (await audit("action:eq:member_added")).some((r) => r.adminEmail === "kim@example.org" && r.actor === "lea@example.org") && (await audit("action:eq:member_removed")).some((r) => r.actor === "lea@example.org"));
+  const req = await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mfaRequired: true });
+  check("the administrator requires a second factor", req.status === 200 && req.json.data.mfaRequired === true && typeof req.json.data.mfaRequiredAt === "string");
+  check("but not the mode, which is an operator's", req.status === 200 && reason(await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mode: "control" })) === "bad_request" && (await call("GET", "/internal/tenants/dga/settings", AUTH)).json.data.mode === "both");
+  await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mfaRequired: false });
+  await call("PUT", "/admin/tenants/legacy-ws/identity", ADMIN, { mode: "legacy" });
+  check("a workspace still on legacy keeps its people in its engine: 409", reason(await call("GET", "/internal/tenants/legacy-ws/members", AUTH)) === "workspace_legacy" && (await call("GET", "/internal/tenants/legacy-ws/settings", AUTH)).json.data.mode === "legacy");
 
   // ---- the engines' read-only credential
   const roster = await call("GET", "/engine/users/root@example.org", ENGINE);

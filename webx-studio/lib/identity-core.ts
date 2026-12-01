@@ -291,13 +291,33 @@ export type Begun = { kind: "session"; session: SessionTokens } | { kind: "mfa";
 
 export type WorkspaceSignIn = { tenantKey: string; mode: "legacy" | "both" | "control"; issuer?: string; clientId?: string; clientSecret?: string | null };
 
+/** A workspace's sign-in settings as webx-control shows them to Studio's screens (step 7): never the client secret itself. */
+export type WorkspaceSettings = {
+  tenantKey: string; mode: "legacy" | "both" | "control"; issuer: string | null; clientId: string | null; hasClientSecret: boolean;
+  allowJit: boolean; jitRole: string | null; requireVerifiedEmail: boolean; mfaRequired: boolean; mfaRequiredAt: string | null; acceptIdpMfa: boolean;
+};
+
+/** A member of a workspace that signs in through webx-control, as webx-control keeps them (members.rs, step 7). */
+export type Member = {
+  email: string; name: string | null; role: string | null; customRole: string | null; disabled: boolean; superAdmin: boolean; mfaEnrolled: boolean;
+};
+
+/** What a workspace's administrator may change of how it signs in (members.rs ADMIN_SETTINGS). */
+export type SettingsChange = Partial<{ issuer: string; clientId: string; clientSecret: string; allowJit: boolean; jitRole: string | null; mfaRequired: boolean; acceptIdpMfa: boolean }>;
+
 export function createBroker(cfg: IdentityConfig, fetchImpl: typeof fetch = fetch) {
-  async function call(method: string, path: string, body?: unknown, timeoutMs = 8000): Promise<{ status: number; data: any }> {
+  /** A call with the broker credential; `person` adds the access token of the person a change is made for (step 7), and `as`
+   * replaces the broker credential with a person's own token (their own second factor, /api/auth/mfa). */
+  async function call(method: string, path: string, body?: unknown, timeoutMs = 8000, opts: { person?: string; as?: string } = {}): Promise<{ status: number; data: any }> {
     let r: Response;
     try {
       r = await fetchImpl(`${cfg.baseUrl}${path}`, {
         method,
-        headers: { Authorization: `Bearer ${cfg.token}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+        headers: {
+          Authorization: `Bearer ${opts.as ?? cfg.token}`,
+          ...(opts.person ? { "X-WebX-Access-Token": opts.person } : {}),
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
@@ -369,6 +389,55 @@ export function createBroker(cfg: IdentityConfig, fetchImpl: typeof fetch = fetc
       const r = await fetchImpl(`${cfg.baseUrl}/.well-known/jwks.json`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error(`key set: ${r.status}`);
       return r.json();
+    },
+
+    // ---- step 7: a workspace that signs in through webx-control keeps its people and its sign-in there
+
+    /** A workspace's sign-in settings without the secret, in any mode (Studio reads the mode to know where the workspace's people are
+     * kept): null when webx-control has none for it, which means legacy. */
+    async settings(tenantKey: string): Promise<WorkspaceSettings | null> {
+      try {
+        return (await call("GET", `/internal/tenants/${encodeURIComponent(tenantKey)}/settings`, undefined, 5000)).data;
+      } catch (e) {
+        if (e instanceof BrokerError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    /** An administrator changes how the workspace signs in; webx-control checks that `accessToken`'s person may. */
+    async saveSettings(tenantKey: string, accessToken: string, change: SettingsChange): Promise<WorkspaceSettings> {
+      return (await call("PUT", `/internal/tenants/${encodeURIComponent(tenantKey)}/settings`, change, 8000, { person: accessToken })).data;
+    },
+    async members(tenantKey: string): Promise<Member[]> {
+      const { data } = await call("GET", `/internal/tenants/${encodeURIComponent(tenantKey)}/members`);
+      return Array.isArray(data) ? data : [];
+    },
+    /** A member, or a super admin (who may act in every workspace); null for anyone else. */
+    async member(tenantKey: string, email: string): Promise<Member | null> {
+      try {
+        return (await call("GET", `/internal/tenants/${encodeURIComponent(tenantKey)}/members/${encodeURIComponent(email)}`, undefined, 5000)).data;
+      } catch (e) {
+        if (e instanceof BrokerError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    /** Adds a person or changes their role there; `created` when webx-control made the person. */
+    async saveMember(tenantKey: string, email: string, accessToken: string, body: { role: string; customRole?: string | null; name?: string }): Promise<{ member: Member; created: boolean }> {
+      const { status, data } = await call("PUT", `/internal/tenants/${encodeURIComponent(tenantKey)}/members/${encodeURIComponent(email)}`, body, 8000, { person: accessToken });
+      return { member: data, created: status === 201 };
+    },
+    /** False when they were not a member. */
+    async removeMember(tenantKey: string, email: string, accessToken: string): Promise<boolean> {
+      try {
+        await call("DELETE", `/internal/tenants/${encodeURIComponent(tenantKey)}/members/${encodeURIComponent(email)}`, undefined, 8000, { person: accessToken });
+        return true;
+      } catch (e) {
+        if (e instanceof BrokerError && e.status === 404) return false;
+        throw e;
+      }
+    },
+    /** The person's own second factor (step 4's /api/auth/mfa), with their own access token rather than the broker credential. */
+    async mfa(accessToken: string, what: "status" | "start" | "confirm" | "disable", body?: { code?: string }): Promise<any> {
+      return (await call(what === "status" ? "GET" : "POST", `/api/auth/mfa/${what}`, what === "status" ? undefined : body ?? {}, 8000, { as: accessToken })).data;
     },
   };
 }
