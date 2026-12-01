@@ -51,12 +51,16 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
     // see strapi-cms's console controller), but user management has no such
     // restriction. If this were still routing through activeAdapter() (the
     // Strapi session's own engine) instead of the tenant's own engine, this
-    // would 500 instead of listing real WordPress users.
+    // would 500 instead of listing real WordPress users. A workspace's people
+    // are the engine's users on its roster in Strapi (adminEmails), so the
+    // WordPress workspace picked (the first in the list) needs someone there:
+    // CI's e2e-full-stack makes orst-editor and royalsociety-editor, whom
+    // Strapi's seed puts on those rosters.
     //
     // The list for the workspace the page opens on is held back until after the pick: a late answer for the workspace
     // picked before must not replace the picked one's list. Found in e2e-full-stack, where the first call to the route was
-    // the slower one (the dev server compiling it) and the page showed the first workspace's people, none, under a
-    // WordPress workspace's name.
+    // the slower one (the dev server compiling it): this test passed showing people under the name of a WordPress
+    // workspace that had nobody on its roster, the people of the workspace the page opened on.
     let picked = "";
     const held: Promise<unknown>[] = []; // each held-back list, once the page has it
     await page.route("**/api/cms/auth/users?*", async (route) => {

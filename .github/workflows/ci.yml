@@ -746,9 +746,12 @@ jobs:
           pw=$(wp user application-password create wpadmin e2e --porcelain | tr -d '\r\n')
           echo "::add-mask::$pw"
           echo "WP_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
-          # Studio shows a WordPress session only its own workspace's content, and the administrator is on no workspace's
-          # roster; Strapi's seed lists orst-editor@orst.local as ORST's, so the Studio round trip signs in as them
-          wp user create orst-editor orst-editor@orst.local --role=editor --user_pass="ci-wp-orst-${{ github.run_id }}"
+          # Strapi's seed puts these two on ORST's and the Royal Society's rosters: Studio lists a workspace's people as the
+          # engine's users on its roster (user management's picker), and shows a WordPress session only its own workspace's
+          # content while the administrator is on no roster, so the Studio round trip signs in as ORST's editor
+          for t in orst royalsociety; do
+            wp user create "$t-editor" "$t-editor@$t.local" --role=editor --user_pass="ci-wp-$t-${{ github.run_id }}"
+          done
           pw=$(wp user application-password create orst-editor e2e --porcelain | tr -d '\r\n')
           echo "::add-mask::$pw"
           echo "WP_ORST_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
