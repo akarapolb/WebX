@@ -42,7 +42,8 @@ pub fn may(role: &str, custom_role: Option<&str>, action: &str) -> bool {
 /// hyphens, at most 64 characters.
 pub fn valid_custom_role_key(k: &str) -> bool {
     let n = k.chars().count();
-    (1..=64).contains(&n) && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || ('\u{0E01}'..='\u{0E59}').contains(&c))
+    // the Thai block's letters, vowels, tone marks and digits: not its unassigned U+0E3B to U+0E3E (C4 step 7 review)
+    (1..=64).contains(&n) && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || ('\u{0E01}'..='\u{0E3A}').contains(&c) || ('\u{0E3F}'..='\u{0E59}').contains(&c))
 }
 
 /// The table, for engines (`GET /engine/roles`).
@@ -107,7 +108,7 @@ mod tests {
         for k in ["reviewer", "editor-lite", "ผู้ตรวจ", "team-2", "บรรณาธิการ-ข่าว"] {
             assert!(valid_custom_role_key(k), "{k}");
         }
-        for k in ["", "Reviewer", "a b", "a_b", "x/y", "a.b", &"a".repeat(65), "role\n"] {
+        for k in ["", "Reviewer", "a b", "a_b", "x/y", "a.b", &"a".repeat(65), "role\n", "a\u{0E3B}b", "\u{0E3E}"] {
             assert!(!valid_custom_role_key(k), "{k:?}");
         }
     }

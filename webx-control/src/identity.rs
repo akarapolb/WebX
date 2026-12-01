@@ -422,8 +422,14 @@ pub fn verify_token(keys: &Keys, token: &str, aud: &str, now_secs: i64, leeway_s
 /// them off before their token expires, and a user who was deleted and made again does not inherit the old one's tokens. What the
 /// token says about the user must also still be true (a token tied to no session can be ended no other way): the super admin flag,
 /// and the workspace, role and custom role it acts with, and every membership it lists. A change since it was made refuses it.
+#[cfg(test)]
 pub fn verify(conn: &Connection, keys: &Keys, token: &str, aud: &str, now_secs: i64) -> Result<Value, String> {
-    let claims = verify_token(keys, token, aud, now_secs, 0)?;
+    verify_within(conn, keys, token, aud, now_secs, 0)
+}
+
+/// `verify` with `leeway` seconds for the token's times (a person's token that Studio, which allows 30, passes on: sessions.rs).
+pub fn verify_within(conn: &Connection, keys: &Keys, token: &str, aud: &str, now_secs: i64, leeway: i64) -> Result<Value, String> {
+    let claims = verify_token(keys, token, aud, now_secs, leeway)?;
     let id: i64 = claims["uid"].as_str().and_then(|s| s.parse().ok()).ok_or("not a token")?;
     let Some(u) = get_by_id(conn, id)?.filter(|u| !u.disabled && claims["sub"] == u.email.as_str()) else {
         return Err("user is unknown or disabled".into());

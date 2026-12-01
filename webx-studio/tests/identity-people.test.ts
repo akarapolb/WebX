@@ -40,9 +40,13 @@ const accounts: Account[] = [
   { id: 43, email: "cat@dga.local", isActive: true, roles: [ROLES[1]] },
   { id: 44, email: "bob@pea.local", isActive: true, roles: [ROLES[1]] },
   { id: 45, email: "nan@nsm.local", isActive: true, roles: [ROLES[1]] },
+  { id: 2, email: "scheduler@webx.local", isActive: true, roles: [ROLES[0]] },
+  { id: 46, email: "ops@webx.local", isActive: true, roles: [ROLES[1]] }, // an Editor on no roster
 ];
 /** the engines' own sign-in: a password session's token, and whose it is */
-const LEGACY: Record<string, string> = { "Bearer legacy-ann": "ann@dga.local", "Bearer legacy-nan": "nan@nsm.local" };
+const LEGACY: Record<string, string> = { "Bearer legacy-ann": "ann@dga.local", "Bearer legacy-nan": "nan@nsm.local", "Bearer legacy-ops": "ops@webx.local" };
+/** the next writes of the tenant row that Strapi fails (a removal whose second half fails) */
+let failTenantWrites = 0;
 const strapiWrites: { method: string; path: string; body: any }[] = [];
 const realFetch = globalThis.fetch;
 async function peopleFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -80,6 +84,7 @@ async function peopleFetch(input: RequestInfo | URL, init?: RequestInit): Promis
   if (u.pathname.includes("api::tenant.tenant")) {
     const m = /api::tenant\.tenant\/([^/]+)$/.exec(u.pathname);
     if (m && method === "PUT") {
+      if (failTenantWrites > 0) { failTenantWrites--; return json({ error: { message: "Strapi is busy" } }, 500); }
       const t = tenants.find((x) => x.documentId === decodeURIComponent(m[1]) || String(x.id) === decodeURIComponent(m[1]));
       Object.assign(t, body);
       return json({ data: t });
@@ -193,6 +198,7 @@ describe("C4 step 7: a workspace whose people webx-control keeps", { skip: HAVE_
       gov: await import("../lib/cms/governance"),
       helpers: await import("../lib/cms/route-helpers"),
       login: await import("../app/api/auth/sso/login/route"),
+      login2: await import("../app/api/auth/login/route"),
       callbackFor: await import("../app/api/auth/sso/callback/[tenant]/route"),
       users: await import("../app/api/cms/auth/users/route"),
       user: await import("../app/api/cms/auth/users/[id]/route"),
@@ -331,19 +337,102 @@ describe("C4 step 7: a workspace whose people webx-control keeps", { skip: HAVE_
     assert.equal(nsm.name, "NSM Office");
   });
 
-  it("the SSO screen shows webx-control's provider and the workspace's own callback address, never the secret, and saves there", async () => {
+  it("the SSO screen shows webx-control's provider and the workspace's own callback address, never the secret; the provider is an operator's", async () => {
     const r = await call(lea, "GET", "/api/cms/sso?tenant=dga", lib.sso.GET);
     assert.equal(r.json.managedBy, "control");
     assert.equal(r.json.callbackPath, "/api/auth/sso/callback/dga");
     assert.equal(r.json.issuerUrl, idp.issuer);
     assert.equal(r.json.hasSecret, true);
     assert.ok(!("clientSecret" in r.json));
-    const saved = await call(lea, "PUT", "/api/cms/sso?tenant=dga", lib.sso.PUT, { enabled: true, issuerUrl: idp.issuer, clientId: idp.clientId, acceptIdpMfa: true });
-    assert.equal(saved.status, 200, JSON.stringify(saved.json));
-    assert.equal(saved.json.endsSessions, false);
-    assert.equal((await admin("GET", "/admin/tenants/dga/identity")).json.data.acceptIdpMfa, true);
-    assert.equal((await call(lea, "PUT", "/api/cms/sso?tenant=dga", lib.sso.PUT, { enabled: false })).status, 400, "the mode is an operator's");
-    assert.equal((await call(ann, "PUT", "/api/cms/sso?tenant=dga", lib.sso.PUT, { enabled: true, acceptIdpMfa: false })).status, 403, "an editor");
+    // C4 step 7 review: an administrator who picks the provider and adds an existing account can act as that person
+    for (const body of [{ enabled: true, issuerUrl: "https://evil.example/realms/x" }, { enabled: true, acceptIdpMfa: true }, { enabled: true, allowJit: true, jitRole: "editor" }, { enabled: false }]) {
+      assert.equal((await call(lea, "PUT", "/api/cms/sso?tenant=dga", lib.sso.PUT, body)).status, 409, JSON.stringify(body));
+    }
+    const s = (await admin("GET", "/admin/tenants/dga/identity")).json.data;
+    assert.deepEqual([s.issuer, s.acceptIdpMfa, s.allowJit], [idp.issuer, false, false]);
+  });
+
+  it("an engine account on no roster is nobody's, and a session the engine turns down reads nothing (found in the step 7 review)", async () => {
+    const ops = new Jar();
+    ops.kept.set("webx_session", { value: "legacy-ops", path: "/" });
+    // before: taken for an operator, it was offered the engine's Super Admin role for any workspace
+    const roles = await call(ops, "GET", "/api/cms/auth/roles?tenant=pea", lib.roles.GET);
+    assert.equal(roles.status, 403, JSON.stringify(roles.json));
+    const bad = new Jar();
+    bad.kept.set("webx_session", { value: "not-a-token", path: "/" });
+    const read = (jar: Jar) => call(jar, "GET", "/x", () => lib.helpers.handle(() => lib.gov.governed.list("api::tenant.tenant")));
+    assert.equal((await read(bad)).status, 401, "every workspace's tenant row was read as nobody");
+    assert.equal((await read(ops)).status, 403);
+  });
+
+  it("a workspace's row is created and removed by an operator: deleting your own put you on no roster (found in the step 7 review)", async () => {
+    const legacy = new Jar();
+    legacy.kept.set("webx_session", { value: "legacy-nan", path: "/" });
+    const del = await call(legacy, "DELETE", "/x", () => lib.helpers.handle(() => lib.gov.governed.remove("api::tenant.tenant", "t-nsm")));
+    assert.equal(del.status, 403, JSON.stringify(del.json));
+    const made = await call(legacy, "POST", "/x", () => lib.helpers.handle(() => lib.gov.governed.create("api::tenant.tenant", { key: "mine", name: "Mine", adminEmails: ["nan@nsm.local"] })));
+    assert.equal(made.status, 403, JSON.stringify(made.json));
+    assert.ok(tenants.some((t) => t.key === "nsm"));
+  });
+
+  it("someone who already belongs elsewhere is an operator's to add, in Strapi as in webx-control (found in the step 7 review)", async () => {
+    await admin("PUT", "/admin/users/zed@else.local", { memberships: [{ tenantKey: "pea", role: "editor" }] });
+    for (const email of ["bob@pea.local", "scheduler@webx.local", "root@webx.local", "ops@webx.local", "zed@else.local"]) {
+      const r = await addUser(lea, { firstname: "X", lastname: "", email, roleId: "author" });
+      assert.equal(r.status, 409, `${email}: ${JSON.stringify(r.json)}`);
+      assert.equal((await member(email))?.role ?? null, null, `${email} is not a member`);
+      assert.ok(!dga().adminEmails.includes(email), `${email} is not on dga's roster`);
+    }
+  });
+
+  it("a role change is for a member: it never adds anyone, past the seat limit or otherwise (found in the step 7 review)", async () => {
+    const r = await setRole(lea, "nobody@dga.local", { role: "editor" });
+    assert.equal(r.status, 404);
+    assert.equal(await member("nobody@dga.local"), null);
+  });
+
+  it("a removal whose Strapi half failed is finished by trying again (found in the step 7 review)", async () => {
+    assert.equal((await addUser(lea, { firstname: "Rex", lastname: "", email: "rex@dga.local", roleId: "author" })).status, 200);
+    failTenantWrites = 1;
+    const first = await removeUser(lea, "rex@dga.local");
+    assert.ok(first.status >= 500, `the Strapi half fails: ${first.status}`);
+    assert.equal(await member("rex@dga.local"), null, "webx-control has let them go");
+    assert.ok(dga().adminEmails.includes("rex@dga.local"), "Strapi still lists them");
+    const again = await removeUser(lea, "rex@dga.local");
+    assert.equal(again.status, 200, JSON.stringify(again.json));
+    assert.ok(!dga().adminEmails.includes("rex@dga.local"));
+    assert.ok(!accounts.some((a) => a.email === "rex@dga.local"));
+    assert.equal((await removeUser(lea, "rex@dga.local")).status, 404, "and now there is nothing left to take out");
+  });
+
+  it("a password session never manages a workspace whose people webx-control keeps, the assistant's policy included (found in the step 7 review)", async () => {
+    const legacy = new Jar();
+    legacy.kept.set("webx_session", { value: "legacy-ann", path: "/" });
+    const me = await call(legacy, "GET", "/x", () => lib.helpers.handle(() => lib.gov.governed.auth.me()));
+    assert.equal(me.json.manages, false);
+    const policy = await call(legacy, "PUT", "/x", () => lib.helpers.handle(() => lib.gov.saveAgentPolicy("dga", { level: "draft_submit" })));
+    assert.equal(policy.status, 403, JSON.stringify(policy.json));
+    assert.equal(dga().features.agent.level, "read");
+  });
+
+  it("the password way in stays closed to whoever's second factor webx-control keeps, or who is past the deadline without one (found in the step 7 review)", async () => {
+    const login = (email: string) => call(new Jar(), "POST", "/api/auth/login", lib.login2.POST, { email, password: "their-password" });
+    assert.equal((await login("lea@dga.local")).status, 200, "no factor, no requirement: the password way stays, as \"both\" means");
+    // lea sets up a factor through her webx-control session
+    const started = await call(lea, "POST", "/api/cms/mfa/start", lib.mfaStart.POST, {});
+    const confirmed = await call(lea, "POST", "/api/cms/mfa/confirm", lib.mfaConfirm.POST, { code: lib.totp(started.json.secret) });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.json));
+    const refused = await login("lea@dga.local");
+    assert.equal(refused.status, 403);
+    assert.equal(refused.json.reason, "second_factor_elsewhere");
+    assert.equal((await call(lea, "POST", "/api/cms/mfa/disable", lib.mfaDisable.POST, { code: confirmed.json.recoveryCodes[0] })).status, 200);
+    // past the workspace's deadline without a factor
+    assert.equal((await admin("PUT", "/admin/tenants/dga/identity", { mode: "both", issuer: idp.issuer, clientId: idp.clientId, mfaRequired: true, mfaRequiredAt: "2026-01-01T00:00:00.000Z" })).status, 200);
+    const overdue = await login("lea@dga.local");
+    assert.equal(overdue.status, 403);
+    assert.equal(overdue.json.reason, "mfa_required");
+    assert.equal((await admin("PUT", "/admin/tenants/dga/identity", { mode: "both", issuer: idp.issuer, clientId: idp.clientId })).status, 200);
+    assert.equal((await login("lea@dga.local")).status, 200);
   });
 
   it("the MFA requirement is webx-control's, with Strapi's in step from the same moment", async () => {
@@ -411,16 +500,12 @@ describe("C4 step 7: a workspace whose people webx-control keeps", { skip: HAVE_
     assert.deepEqual(await run(), { ok: false, reason: "owner_revoked" }, "nor someone webx-control no longer has");
     await admin("PUT", "/admin/users/ann@dga.local", { memberships: [{ tenantKey: "dga", role: "editor" }] });
     assert.equal((await run()).ok, true);
+    // R7 (found in the step 7 review): an owner past the workspace's deadline without a second factor waits
+    await admin("PUT", "/admin/tenants/dga/identity", { mode: "both", issuer: idp.issuer, clientId: idp.clientId, mfaRequired: true, mfaRequiredAt: "2026-01-01T00:00:00.000Z" });
+    assert.deepEqual(await run(), { ok: false, reason: "owner_revoked" });
+    await admin("PUT", "/admin/tenants/dga/identity", { mode: "both", issuer: idp.issuer, clientId: idp.clientId });
     dga().features = { agent: { level: "read" } };
     lib.gov.invalidateTenantCache();
   });
 
-  it("a new provider, saved by the administrator, ends the sessions made with the old one, hers included", async () => {
-    const j = await signIn(new Jar(), "dga", "lea@dga.local");
-    const r = await call(j, "PUT", "/api/cms/sso?tenant=dga", lib.sso.PUT, { enabled: true, issuerUrl: "https://idp.example/realms/dga-new" });
-    assert.equal(r.status, 200, JSON.stringify(r.json));
-    assert.equal(r.json.endsSessions, true);
-    assert.equal(await lib.id.sessionFromToken(j.get("webx_cs")!.value), null, "her session has ended");
-    assert.equal((await admin("GET", "/admin/tenants/dga/identity")).json.data.issuer, "https://idp.example/realms/dga-new");
-  });
 });

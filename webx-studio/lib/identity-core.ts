@@ -300,6 +300,8 @@ export type WorkspaceSettings = {
 /** A member of a workspace that signs in through webx-control, as webx-control keeps them (members.rs, step 7). */
 export type Member = {
   email: string; name: string | null; role: string | null; customRole: string | null; disabled: boolean; superAdmin: boolean; mfaEnrolled: boolean;
+  /** the workspace requires a second factor, its grace period is over and they have none (their background jobs wait, R7) */
+  mfaOverdue?: boolean;
 };
 
 /** What a workspace's administrator may change of how it signs in (members.rs ADMIN_SETTINGS). */

@@ -30,7 +30,9 @@ export default function Security({ onEnabled }: { onEnabled?: () => void } = {})
   async function loadStatus() {
     try {
       const r = await fetch("/api/cms/mfa/status");
-      const j = await r.json();
+      const j = await r.json().catch(() => ({}));
+      // an answer that is not one (signed out, the sign-in service down) is not "off" (C4 step 7 review)
+      if (!r.ok) { setErr(j.error || "Cannot read your second factor's state just now."); return; }
       setStep(j.enabled ? "on" : "off");
       setViaControl(j.via === "control");
       if (!j.enabled) {

@@ -642,10 +642,9 @@ is `legacy` until an operator switches one.** What was built, and where it diffe
   `workspace_identity_saved`). A workspace still on `legacy` is refused (409): its engine keeps its people. **Beyond the list:** the
   last administrator stays (`last_admin`); a change of someone's role or custom role ends their sessions in that workspace only (the
   token names both), and taking them out does the same, leaving their account and their other workspaces; a name is set only for a
-  person made there. An administrator may change the provider (issuer, client, secret), whether the provider's own second factor
-  counts, making people on the spot, and the MFA requirement; the mode, whether unverified e-mails count, disabling or deleting a
-  person, super admins and identities stay the operator's. A new provider ends the sessions made with the old one, the
-  administrator's own included.
+  person made there. An administrator may require a second factor; the provider (issuer, client, secret), whether its own second
+  factor counts, making people on the spot, the mode, whether unverified e-mails count, disabling or deleting a person, super admins
+  and identities are the operator's (the provider was an administrator's until the review below).
 - Studio, for a workspace in `both` or `control` (asked of webx-control each time, never cached; with the switch off every workspace
   is legacy, as before): the Users screen lists webx-control's members with their roles there, adds people, changes a role (new: a
   role picker on each row) and removes people, through webx-control. The roles offered are webx-control's `admin`, `editor` and
@@ -659,8 +658,8 @@ is `legacy` until an operator switches one.** What was built, and where it diffe
   `custom-role` records under the same document id (what the engines read from step 8); deleting one takes it from the people who had
   it, in webx-control first.
 - SSO: the screen shows webx-control's provider and the workspace's own callback address to register (`/api/auth/sso/callback/<key>`),
-  never the secret, and saves to webx-control. Strapi's old SSO settings stay as they were, for a rollback, and the old SSO
-  (`ssoLogin`) refuses such a workspace as well: no shadow account or stored password is made for it.
+  never the secret; an operator changes the provider (since the review below). Strapi's old SSO settings stay as they were, for a
+  rollback, and the old SSO (`ssoLogin`) refuses such a workspace as well: no shadow account or stored password is made for it.
 - Security: the MFA requirement is webx-control's, written to Strapi too from the same moment (so the password sign-in of `both` asks
   for the same); it is not hidden for an SSO workspace (webx-control enforces it whatever the provider). A person signed in through
   webx-control sets up, replaces and switches off their own second factor in webx-control from the Security screen (step 4's routes,
@@ -720,6 +719,48 @@ the second factor again before a sensitive change (`auth_time`). **Before a Stra
 people and factors (`tools/migrate-users.mjs`, `tools/migrate-mfa.mjs`), register its own callback address at its provider, add the
 privacy notice's line (R11), and tell its administrators that people, roles, SSO and the MFA requirement are then managed by signing in
 with the organisation's account.
+
+**Code review of step 7, 2026-12-01.** Three reviewers who had not written the code read it apart from each other (webx-control's side;
+Studio's people and roles; the second factor, SSO and the session) and proved most findings with tests on the real binary through Studio's
+own route handlers. Two of them found the same high one on their own. All are fixed, each with a test, and the reviewers' proofs now fail:
+- *Critical, live before step 7, for everyone:* a member could delete their own workspace's row through the generic content route; on no
+  roster afterwards, Studio took them for an operator (any workspace's people and roles, the engine's Super Admin role, API tokens).
+  **A workspace is created and removed by an operator now, and only the engine's own super admin acts with no workspace: anyone else on
+  no roster is refused (403)**, which also closes it for someone taken off a roster while their session lived.
+- *High, live before step 7:* a session the engine turned down read on as "nobody" through the generic routes, which for the bookkeeping
+  types meant every workspace's rows (rosters, SSO settings, the audit log) on the scheduler's credential. **Reading needs someone.**
+- *High, found by two reviewers:* an administrator who could both add an existing account and pick the workspace's provider could have
+  that provider vouch for another workspace's person and act as them (set up their second factor, lock their codes, enter on the
+  provider's word for a second factor); a provider saved wrong locked every administrator out. **The provider, its client and secret,
+  whether its second factor counts and making people on the spot are the operator's again; an administrator adds only someone new, or
+  someone whose account is the workspace's alone (no other membership, no sign-in identity at another provider, not a super admin), and
+  in Strapi no account that is not already on the workspace's roster (a Super Admin, the scheduler, another workspace's member: Strapi
+  gives an e-mail one workspace, so it would have moved them here); a link made while someone was a member no longer brings them back on
+  the spot (R6); a super admin's memberships are the operator's and do not count as the workspace's administrators.**
+- *High:* in a workspace on `both`, a second factor set up or replaced through webx-control did not protect the password way in, which
+  checks only Strapi's, and the workspace's requirement held there only as the overlay. **In such a workspace the password sign-in now
+  refuses whoever's second factor webx-control keeps, and whoever is past the deadline without one: they sign in with the organisation's
+  account.**
+- *Medium:* a provider's word on the second factor, believed where a session was made, moved with the session into a workspace that does
+  not believe it (R8). **A session records how its second factor was given; the provider's word moves only where the target believes the
+  same provider's.**
+- *Medium:* a password session in a switched workspace kept the old rule for the assistant's policy, the global field policies, the tenant
+  row and who sees every job: **it manages nothing there now (D22).** A removal whose Strapi half failed could not be finished: **trying
+  again finishes it.** A role change on someone who was not a member added them, past the seat limit: **404.** An owner past the
+  workspace's second-factor deadline still ran background jobs: **R7 in Studio too.**
+- *Low:* the cookie with the new token after a second factor outlived the session (**the session's end**); for 30 seconds after a token's
+  end Studio still took the session while webx-control refused the same token (**webx-control takes a person's token from Studio within
+  the same 30 seconds while the session is good**); the Security screen took an error for "off"; another Studio process's 30-second cache
+  refused a token just made elsewhere (**asked once more before refusing**); `domains` and `active` join the tenant fields only an
+  operator changes; custom-role keys no longer take unassigned Thai code points; e-mails in the routes are trimmed; names are counted in
+  bytes, as the operator's route counts them; the settings' audit row names the session; the copy of custom roles says when it cannot be
+  kept.
+- **Not changed:** field policies are global (an administrator's change applies to every workspace), as before step 7; the old SSO's
+  Keycloak reconciliation still runs for a switched workspace's Strapi accounts; a password session made before someone set up a second
+  factor in webx-control lasts until it ends; the tenant list is read 500 rows at a time; webx-control accepts an operator's issuer on a
+  private address (Studio refuses one in production).
+- Proof, beyond the counts above: `cargo test` 242 (`members.rs` 12, three new in `sessions.rs`), `tools/sessions-test.mjs` 123 checks,
+  `tests/identity-people.test.ts` 20.
 
 **Step 8 - Strapi verifies the acting token** (`strapi-cms/src/`).
 - New `utils/webx-token.ts` (Node crypto Ed25519 verify with a JWKS cache, the same call `tools/identity-test.mjs:53` uses).

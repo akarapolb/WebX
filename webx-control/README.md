@@ -407,8 +407,8 @@ spaces at either end (HTTP drops them from a header, so they cannot be part of o
 
 ### A workspace's own administrators (step 7, `src/members.rs`; broker credential)
 
-Once a workspace signs in through control (`both` or `control`), its people, their roles, its provider and its MFA requirement are kept
-here, and Studio's Users, SSO and Security screens read and write them through these routes. Reads take the broker credential alone (Studio
+Once a workspace signs in through control (`both` or `control`), its people, their roles and its MFA requirement are kept here, and
+Studio's Users and Security screens read and write them through these routes (its provider is an operator's, through the admin API). Reads take the broker credential alone (Studio
 decides who may see a screen); **a change also carries the access token of the person making it** in `X-WebX-Access-Token`, so that neither
 the credential nor a person's token alone is enough, and control decides for itself whether that person may (D22): a good session of full
 scope in that very workspace, of an admin there without a custom role, or of a super admin. Each change is a row in the audit table under
@@ -417,15 +417,17 @@ that person's address, with their session. A `legacy` workspace is refused (409 
 | Call | Meaning |
 |---|---|
 | `GET /internal/tenants/<key>/settings` | how the workspace signs in, as the operator's view shows it (the client secret only as `hasClientSecret`), in any mode: Studio reads the mode here to know where a workspace's people are kept. 404 with no settings (that is `legacy`) |
-| `PUT /internal/tenants/<key>/settings` body any of `{issuer, clientId, clientSecret, allowJit, jitRole, mfaRequired, acceptIdpMfa}` | an administrator changes how the workspace signs in; what is left out stays as it is, and the operator's checks apply (`PUT /admin/tenants/<key>/identity`). `mode`, `requireVerifiedEmail` and `mfaRequiredAt` stay the operator's (400). A new provider ends the sessions made with the old one, the administrator's own included. 200 with the settings |
-| `GET /internal/tenants/<key>/members` | `[{email, name, role, customRole, disabled, superAdmin, mfaEnrolled}]`, by e-mail |
+| `PUT /internal/tenants/<key>/settings` body `{mfaRequired}` | an administrator requires a second factor of everyone (or stops); the grace period counts from when it was first required. Anything else is the operator's (400): the provider, client and secret, whether the provider's own second factor counts, making people on the spot, the mode, unverified e-mails, `mfaRequiredAt` (the code review of step 7: an administrator who picks the provider and adds an existing account takes it over). 200 with the settings |
+| `GET /internal/tenants/<key>/members` | `[{email, name, role, customRole, disabled, superAdmin, mfaEnrolled, mfaOverdue}]`, by e-mail; `mfaOverdue`: the workspace requires a second factor, its grace period is over and they have none |
 | `GET /internal/tenants/<key>/members/<email>` | one of them, or a super admin (who may act in every workspace); 404 for anyone else. Studio asks before each slice of a background job |
-| `PUT /internal/tenants/<key>/members/<email>` body `{role, customRole?, name?}` | add a person (201 when control made them) or change their role there (200). `customRole` left out keeps theirs, `null` takes it away; `name` is used only for a person made here. A change of role or custom role ends their sessions in this workspace, and only here. Disabling, super admins and identities are the operator's (400) |
+| `PUT /internal/tenants/<key>/members/<email>` body `{role, customRole?, name?}` | add a person (201 when control made them) or change their role there (200). Only someone new, or someone whose account is the workspace's alone (no other membership, no sign-in identity at another provider), is added this way; anyone else, and any super admin, is the operator's (409 `operator_required`). `customRole` left out keeps theirs, `null` takes it away; `name` (at most 200 bytes) is used only for a person made here. A change of role or custom role ends their sessions in this workspace, and only here. Disabling and identities are the operator's (400) |
 | `DELETE /internal/tenants/<key>/members/<email>` | take them out of the workspace: their sessions here end, their account and other workspaces stay. 404 when they are not a member |
 
-Refusals carry `error.details.reason`: `unauthenticated` (no token, or not a live session's), `mfa_enrolment_required` (an `enroll`
+The person's token is taken up to 30 seconds past its end, as Studio takes it, while its session is still good. Refusals carry
+`error.details.reason`: `unauthenticated` (no token, or not a live session's), `operator_required`, `mfa_enrolment_required` (an `enroll`
 session), `other_workspace` (a session in another workspace), `not_an_administrator`, `last_admin` (409: the workspace would have no
-enabled admin without a custom role left; an operator can still do it), `workspace_legacy`, `workspace_not_configured`, `bad_request`.
+enabled admin without a custom role left, super admins not counted; an operator can still do it), `workspace_legacy`,
+`workspace_not_configured`, `bad_request`.
 Audit rows: `member_added`, `member_changed`, `member_saved` (content type `webx::membership`) and `workspace_identity_saved` with the
 administrator as actor.
 

@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   previous_hash BLOB,
   previous_until INTEGER,
   mfa_at INTEGER,
+  mfa_via TEXT,
   amr TEXT NOT NULL DEFAULT '[]',
   ip TEXT,
   ua TEXT,
@@ -116,6 +117,10 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     let cols = tx.columns("sessions").map_err(e)?;
     if !cols.is_empty() && !cols.iter().any(|c| c == "scope") {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'").map_err(e)?;
+    }
+    // how the second factor was given (step 7 review): sessions from before have none recorded, and count as a code
+    if !cols.is_empty() && !cols.iter().any(|c| c == "mfa_via") {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN mfa_via TEXT").map_err(e)?;
     }
     tx.commit().map_err(e)
 }
@@ -327,11 +332,11 @@ fn open_for_sessions(p: Option<Policy>) -> Result<Policy, (&'static str, &'stati
 /// and a client id. Returns true when the row was created. Going back to `legacy` ends every session in the workspace (a super admin's
 /// too); a new provider ends the sessions of the people tied to the old one.
 pub fn put_policy(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, body: &Value, now: i64) -> Result<bool, String> {
-    put_policy_as(conn, secrets, tenant, body, now, "admin")
+    put_policy_as(conn, secrets, tenant, body, now, "admin", "")
 }
 
 /// `put_policy` with who did it on the record: "admin" for an operator, a workspace administrator's e-mail (step 7, members.rs).
-pub(crate) fn put_policy_as(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, body: &Value, now: i64, actor: &str) -> Result<bool, String> {
+pub(crate) fn put_policy_as(conn: &Connection, secrets: Option<&SecretKey>, tenant: &str, body: &Value, now: i64, actor: &str, note: &str) -> Result<bool, String> {
     if !identity::valid_tenant(tenant) {
         return Err(format!("tenantKey {tenant:?} is not valid"));
     }
@@ -431,7 +436,7 @@ pub(crate) fn put_policy_as(conn: &Connection, secrets: Option<&SecretKey>, tena
         issuer.unwrap_or("-"),
         client_id.unwrap_or("-"),
         if allow_jit { jit_role.unwrap_or("-") } else { "off" },
-    );
+    ) + note;
     audit_row(&tx, now, "workspace_identity_saved", "webx::workspace-identity", Some(tenant), None, Some(tenant), actor, &detail)?;
     tx.commit().map_err(e)?;
     Ok(before.is_none())
@@ -560,9 +565,12 @@ struct Session {
     revoked_reason: Option<String>,
     /// "full", or "enroll" (it may only set up a second factor)
     scope: String,
+    /// how the second factor was given: "code" (an authenticator's or a recovery code), "idp" (the provider said so, where the
+    /// workspace believes it); None without one, or for a session from before this was recorded (taken as a code)
+    mfa_via: Option<String>,
 }
 
-const SESSION_COLS: &str = "id, user_id, tenant_key, issuer, idle_expires_at, absolute_expires_at, refresh_hash, previous_hash, previous_until, mfa_at, amr, created_at, last_used_at, revoked_at, revoked_reason, scope";
+const SESSION_COLS: &str = "id, user_id, tenant_key, issuer, idle_expires_at, absolute_expires_at, refresh_hash, previous_hash, previous_until, mfa_at, amr, created_at, last_used_at, revoked_at, revoked_reason, scope, mfa_via";
 
 fn session(conn: &Connection, sid: &str) -> Result<Option<Session>, String> {
     conn.query_row(&format!("SELECT {SESSION_COLS} FROM sessions WHERE id=?1"), [sid], |r| {
@@ -584,6 +592,7 @@ fn session(conn: &Connection, sid: &str) -> Result<Option<Session>, String> {
             revoked_at: r.get(13)?,
             revoked_reason: r.get(14)?,
             scope: r.get(15)?,
+            mfa_via: r.get(16)?,
         })
     })
     .optional()
@@ -747,10 +756,9 @@ fn decide(conn: &Connection, req: &SignIn) -> Result<Decision, (&'static str, &'
         if user.role_in(&req.tenant).is_some() {
             return Ok(Decision { user: Some(user), add_membership: None, link_by: None, how: "identity" });
         }
-        return match (policy.allow_jit, policy.jit_role) {
-            (true, Some(role)) => Ok(Decision { add_membership: Some((req.tenant.clone(), role)), user: Some(user), link_by: None, how: "jit_membership" }),
-            _ => Err(("not_a_member", "this account is not a member of that workspace")),
-        };
+        // an account that exists is never given a membership on the spot, through a link made while it was a member either (R6; C4
+        // step 7 review: a provider that once vouched for them could otherwise take back someone who has since left for elsewhere)
+        return Err(("not_a_member", "this account is not a member of that workspace"));
     }
     // first sign-in of this (issuer, subject)
     let policy = workspace?;
@@ -922,12 +930,13 @@ fn open_session(conn: &Connection, keys: &Keys, cfg: &Config, req: &SignIn, deci
     let deadline = if mfa_at.is_none() && !mfa::enrolled(&tx, user_id)? { mfa::requirement(policy.mfa_required, policy.mfa_required_at.as_deref(), now).map(|(d, _)| d) } else { None };
     let sid = random_b64(16);
     let secret = random_b64(32);
+    let mfa_via = mfa_at.map(|_| if mfa_how == "mfa=provider" { "idp" } else { "code" });
     let idle = (now + cfg.idle_secs).min(now + cfg.absolute_secs);
     let absolute = now + cfg.absolute_secs;
     tx.execute(
-        "INSERT INTO sessions(id, user_id, tenant_key, issuer, created_at, last_used_at, idle_expires_at, absolute_expires_at, refresh_hash, mfa_at, amr, ip, ua, scope)
-         VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-        params![sid, user_id, req.tenant, req.issuer, now, idle, absolute, sha(&secret), mfa_at, json!(req.amr).to_string(), req.ip, req.user_agent, scope],
+        "INSERT INTO sessions(id, user_id, tenant_key, issuer, created_at, last_used_at, idle_expires_at, absolute_expires_at, refresh_hash, mfa_at, amr, ip, ua, scope, mfa_via)
+         VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![sid, user_id, req.tenant, req.issuer, now, idle, absolute, sha(&secret), mfa_at, json!(req.amr).to_string(), req.ip, req.user_agent, scope, mfa_via],
     )?;
     let user = identity::get_by_id(&tx, user_id)?.ok_or("user vanished")?;
     if created {
@@ -1023,11 +1032,15 @@ pub fn switch(conn: &Connection, keys: &Keys, cfg: &Config, sid: &str, tenant: &
     if !user.super_admin && target.issuer.as_deref() != Some(s.issuer.as_str()) {
         return Err(Refusal::denied("issuer_mismatch", "this session was not made with that workspace's provider: sign in there"));
     }
+    // a second factor the provider vouched for counts only where the workspace believes that provider's (R8): moving into one that
+    // does not, the session is no longer multi-factor there (C4 step 7 review: it kept the word of the workspace it came from)
+    let believed_there = target.accept_idp_mfa && target.issuer.as_deref() == Some(s.issuer.as_str());
+    let (mfa_at, mfa_via) = if s.mfa_via.as_deref() == Some("idp") && !believed_there { (None, None) } else { (s.mfa_at, s.mfa_via.clone()) };
     // the second factor as that workspace requires it: a session cannot leave its `enroll` scope behind by moving, nor carry it
     // into a workspace that does not ask
-    let scope = scope_for(conn, &target, user.id, s.mfa_at, now)?.map_err(|(reason, message)| Refusal::denied(reason, message))?;
+    let scope = scope_for(conn, &target, user.id, mfa_at, now)?.map_err(|(reason, message)| Refusal::denied(reason, message))?;
     let tx = conn.unchecked_transaction()?;
-    tx.execute("UPDATE sessions SET tenant_key=?2, scope=?3 WHERE id=?1", params![sid, tenant, scope])?;
+    tx.execute("UPDATE sessions SET tenant_key=?2, scope=?3, mfa_at=?4, mfa_via=?5 WHERE id=?1", params![sid, tenant, scope, mfa_at, mfa_via])?;
     audit_event(&tx, now, "session_switch", Some(&user.email), Some(tenant), Some(sid), "user", &format!("from {}", s.tenant.as_deref().unwrap_or("-")))?;
     let moved = session(&tx, sid)?.ok_or("session vanished")?;
     let (access, exp) = access_for(keys, cfg, &user, &moved, now)?;
@@ -1147,7 +1160,7 @@ pub fn remove_user(conn: &Connection, email: &str, now: i64) -> Result<bool, Str
 /// in either scope (an `enroll` session is for exactly this).
 fn own_session(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<(User, Session), Refusal> {
     let unauth = || Refusal::new(401, "unauthenticated", "a signed-in person's token is needed");
-    let claims = verify_access(conn, keys, token, now).map_err(|_| unauth())?;
+    let claims = verify_access_within(conn, keys, token, now, PERSON_LEEWAY_SECS).map_err(|_| unauth())?;
     let sid = claims["sid"].as_str().ok_or_else(unauth)?;
     let s = session(conn, sid)?.ok_or_else(unauth)?;
     let user = identity::get_by_id(conn, s.user_id)?.ok_or_else(unauth)?;
@@ -1159,7 +1172,7 @@ fn own_session(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<
 /// that is still good; 401 otherwise.
 pub(crate) fn person_of(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<(User, String, Option<String>, String), Refusal> {
     let unauth = || Refusal::new(401, "unauthenticated", "a signed-in person's token is needed");
-    let claims = verify_access(conn, keys, token, now).map_err(|_| unauth())?;
+    let claims = verify_access_within(conn, keys, token, now, PERSON_LEEWAY_SECS).map_err(|_| unauth())?;
     let sid = claims["sid"].as_str().ok_or_else(unauth)?;
     let s = session(conn, sid)?.ok_or_else(unauth)?;
     let user = check_live(conn, &s, now).map_err(|_| unauth())?;
@@ -1216,7 +1229,7 @@ pub fn mfa_confirm(conn: &Connection, keys: &Keys, cfg: &Config, secrets: Option
     let r = mfa::confirm(&tx, secrets, user.id, code, now);
     match &r {
         Ok((_, replaced)) => {
-            tx.execute("UPDATE sessions SET mfa_at=?2, scope='full' WHERE id=?1", params![s.id, now])?;
+            tx.execute("UPDATE sessions SET mfa_at=?2, scope='full', mfa_via='code' WHERE id=?1", params![s.id, now])?;
             if *replaced {
                 end_where(&tx, now, "user_id=?1 AND id<>?2", params![user.id, s.id], "mfa_replaced", "user")?;
             }
@@ -1229,7 +1242,7 @@ pub fn mfa_confirm(conn: &Connection, keys: &Keys, cfg: &Config, secrets: Option
     let (codes, _) = r.map_err(mfa_refusal)?;
     let upgraded = session(conn, &s.id)?.ok_or("session vanished")?;
     let (access, exp) = access_for(keys, cfg, &user, &upgraded, now)?;
-    Ok(json!({"recoveryCodes": codes, "accessToken": access, "accessExpiresAt": exp}))
+    Ok(json!({"recoveryCodes": codes, "accessToken": access, "accessExpiresAt": exp, "absoluteExpiresAt": upgraded.absolute_expires_at}))
 }
 
 /// Switch the second factor off, with a current code or a recovery code (never a password). The person's other sessions end, and this
@@ -1242,7 +1255,7 @@ pub fn mfa_disable(conn: &Connection, keys: &Keys, cfg: &Config, secrets: Option
     let r = mfa::disable(&tx, secrets, user.id, code, now);
     audit_code(&tx, now, &user, tenant, "switching the factor off", &r)?;
     if r.is_ok() {
-        tx.execute("UPDATE sessions SET mfa_at=NULL WHERE id=?1", [&s.id])?;
+        tx.execute("UPDATE sessions SET mfa_at=NULL, mfa_via=NULL WHERE id=?1", [&s.id])?;
         end_where(&tx, now, "user_id=?1 AND id<>?2", params![user.id, s.id], "mfa_disabled", "user")?;
         mfa_row(&tx, now, "mfa_disabled", &user, tenant, "user", &format!("session {}", s.id))?;
     }
@@ -1254,6 +1267,7 @@ pub fn mfa_disable(conn: &Connection, keys: &Keys, cfg: &Config, secrets: Option
         let (access, exp) = access_for(keys, cfg, &user, &current, now)?;
         out["accessToken"] = json!(access);
         out["accessExpiresAt"] = json!(exp);
+        out["absoluteExpiresAt"] = json!(current.absolute_expires_at);
     }
     Ok(out)
 }
@@ -1393,7 +1407,17 @@ pub fn engine_token(conn: &Connection, keys: &Keys, cfg: &Config, req: &EngineRe
 /// `identity::verify` for a Studio token, and its session, when it has one, must still be good: a logout, a revocation or an
 /// expired session cuts the token off before it runs out.
 pub fn verify_access(conn: &Connection, keys: &Keys, token: &str, now: i64) -> Result<Value, String> {
-    let claims = identity::verify(conn, keys, token, AUD_STUDIO, now)?;
+    verify_access_within(conn, keys, token, now, 0)
+}
+
+/// A token Studio passes on for the person (their own second factor, a workspace administrator's change) is taken as Studio takes it:
+/// up to 30 seconds past its end, while its session is still good (C4 step 7 review: in those seconds Studio still had the session as
+/// signed in and webx-control called it signed out).
+const PERSON_LEEWAY_SECS: i64 = 30;
+
+/// `verify_access` with `leeway` seconds for the token's times; the session is checked as it is now, whatever the leeway.
+fn verify_access_within(conn: &Connection, keys: &Keys, token: &str, now: i64, leeway: i64) -> Result<Value, String> {
+    let claims = identity::verify_within(conn, keys, token, AUD_STUDIO, now, leeway)?;
     if let Some(sid) = claims["sid"].as_str() {
         let s = session(conn, sid)?.ok_or("session has ended")?;
         check_live(conn, &s, now).map_err(|_| "session has ended".to_string())?;
@@ -2358,6 +2382,60 @@ mod tests {
         root.issuer = PEA.into();
         root.amr = vec!["mfa".into()];
         assert_eq!(sign_in(&c, &k, &cfg, &root, T0 + 64).unwrap()["scope"], json!("enroll"), "pea's provider is not believed about dga");
+    }
+
+    #[test]
+    fn the_providers_word_on_the_second_factor_does_not_move_into_a_workspace_that_does_not_believe_it() {
+        // C4 step 7 review: a session made where the provider's "mfa" counted kept it when it moved into a workspace that asks for a code
+        let (c, k, cfg) = setup();
+        let key = secret_key();
+        let (secret, _) = ann_enrols(&c, &k, &cfg, &key, T0);
+        open(&c, "dga", DGA, json!({"acceptIdpMfa": true}), T0 + 60).unwrap();
+        // pea: the same provider, requiring a second factor and not believing the provider's
+        open(&c, "pea", DGA, json!({"mfaRequired": true, "mfaRequiredAt": "2020-01-01T00:00:00.000Z"}), T0 + 60).unwrap();
+        let mut r = req("ann@example.org", "sub-ann", "dga");
+        r.amr = vec!["mfa".into()];
+        let s = sign_in(&c, &k, &cfg, &r, T0 + 61).unwrap();
+        assert_eq!(s["mfa"], json!(true));
+        let sid = s["sessionId"].as_str().unwrap();
+        assert_eq!(reason(switch(&c, &k, &cfg, sid, "pea", T0 + 62)), "mfa_required", "she gives her code there: sign in again");
+        // where the target believes the same provider, the word moves with the session
+        open(&c, "pea", DGA, json!({"acceptIdpMfa": true, "mfaRequired": true, "mfaRequiredAt": "2020-01-01T00:00:00.000Z"}), T0 + 63).unwrap();
+        let moved = switch(&c, &k, &cfg, sid, "pea", T0 + 64).unwrap();
+        let claims = identity::verify(&c, &k, moved["accessToken"].as_str().unwrap(), AUD_STUDIO, T0 + 64).unwrap();
+        assert_eq!(claims["mfa"], json!(true));
+        // a code is a code wherever the session goes
+        let mut at_pea = req("ann@example.org", "sub-ann", "pea");
+        at_pea.issuer = DGA.into();
+        let waiting = pending(super::sign_in(&c, &k, &cfg, &at_pea, T0 + 65).unwrap());
+        let coded = complete_mfa(&c, &k, &cfg, Some(&key), &waiting, &code(&secret, T0 + 95), T0 + 95).unwrap();
+        open(&c, "dga", DGA, json!({"mfaRequired": true, "mfaRequiredAt": "2020-01-01T00:00:00.000Z"}), T0 + 96).unwrap();
+        assert!(switch(&c, &k, &cfg, coded["sessionId"].as_str().unwrap(), "dga", T0 + 97).is_ok());
+    }
+
+    #[test]
+    fn a_confirmed_or_switched_off_factor_says_when_the_session_ends() {
+        // for the cookie that takes the new token (C4 step 7 review: it lasted a day whatever the session's end)
+        let (c, k, cfg) = setup();
+        let key = secret_key();
+        let s = ann_signs_in(&c, &k, &cfg, T0);
+        let token = s["accessToken"].as_str().unwrap();
+        let secret = mfa_start(&c, &k, Some(&key), token, None, T0).unwrap()["secret"].as_str().unwrap().to_string();
+        let done = mfa_confirm(&c, &k, &cfg, Some(&key), token, &code(&secret, T0), T0).unwrap();
+        assert_eq!(done["absoluteExpiresAt"], s["absoluteExpiresAt"]);
+        let off = mfa_disable(&c, &k, &cfg, Some(&key), done["accessToken"].as_str().unwrap(), &code(&secret, T0 + 60), T0 + 60).unwrap();
+        assert_eq!(off["absoluteExpiresAt"], s["absoluteExpiresAt"]);
+    }
+
+    #[test]
+    fn a_link_made_while_someone_was_a_member_does_not_bring_them_back_on_the_spot() {
+        // C4 step 7 review (R6): an account that exists is never given a membership on the spot
+        let (c, k, cfg) = setup();
+        ann_signs_in(&c, &k, &cfg, T0);
+        open(&c, "dga", DGA, json!({"allowJit": true, "jitRole": "viewer"}), T0 + 1).unwrap();
+        set_user(&c, "ann@example.org", json!({"name": "Ann", "memberships": [{"tenantKey": "pea", "role": "viewer"}]}), T0 + 2);
+        assert_eq!(reason(sign_in(&c, &k, &cfg, &req("ann@example.org", "sub-ann", "dga"), T0 + 3)), "not_a_member");
+        assert_eq!(identity::get(&c, "ann@example.org").unwrap().unwrap().role_in("dga"), None);
     }
 
     #[test]

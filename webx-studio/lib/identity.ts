@@ -71,7 +71,13 @@ export async function sessionFromToken(token: string): Promise<ControlSession | 
   if (!w || !token) return null;
   const v = await verifyAccessToken(token, w.keyFor, nowSecs());
   if (!v.ok) return null;
-  const st = await w.status.get(v.claims.sid);
+  let st = await w.status.get(v.claims.sid);
+  if (st && st !== "unavailable" && !tokenMatchesSession(v.claims, st)) {
+    // the token may be newer than what this process last heard of its session (another process refreshed or moved it, or a second
+    // factor was confirmed there): asked once more before it is refused (C4 step 7 review)
+    w.status.forget(v.claims.sid);
+    st = await w.status.get(v.claims.sid);
+  }
   if (st === "unavailable" || !st || !tokenMatchesSession(v.claims, st)) return null;
   return toSession(token, v.claims, st.workspaces);
 }
@@ -236,8 +242,11 @@ export async function viaBroker<T>(fn: (broker: Broker) => Promise<T>): Promise<
 
 /** After the session's second factor changed, webx-control gives a new access token for it (sessions.rs mfa_confirm, mfa_disable): it
  * takes the old one's place in the cookie, and what is cached about the session is dropped, so the next request asks again. */
-export async function replaceAccessToken(sid: string, accessToken: string): Promise<void> {
-  (await cookies()).set(CONTROL_ACCESS_COOKIE, accessToken, { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge: 24 * 3600 });
+export async function replaceAccessToken(sid: string, accessToken: string, absoluteExpiresAt?: number): Promise<void> {
+  // as long as the session lasts, as setSessionCookies does (C4 step 7 review: it lasted a day whatever the session's end)
+  const now = nowSecs();
+  const maxAge = typeof absoluteExpiresAt === "number" && absoluteExpiresAt > now ? absoluteExpiresAt - now : 24 * 3600;
+  (await cookies()).set(CONTROL_ACCESS_COOKIE, accessToken, { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge });
   identity()?.status.forget(sid);
 }
 

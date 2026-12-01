@@ -52,7 +52,7 @@ import { strapiLogin, strapiRefresh, withServiceToken, sessionEngine, actingSess
 import { wordpressLogin } from "../wordpress";
 import { schedulerStrapiToken, schedulerWpToken } from "../serviceCredentials";
 import { controlSessionOrRefuse, identity as identityWiring, replaceAccessToken, viaBroker, workspaceMode, type ControlSession } from "../identity";
-import type { Member, SettingsChange, WorkspaceSettings } from "../identity-core";
+import type { Member, WorkspaceSettings } from "../identity-core";
 import { requestPublicSiteRebuild, forceRebuildNow, getPublicSiteBuildStatus } from "../publicSiteBuild";
 import { genTempPassword } from "./genPassword";
 import { encrypt, decrypt } from "../crypto";
@@ -826,8 +826,7 @@ export async function getTenantSsoConfig(tenantKey: string): Promise<SsoConfigVi
  * one" — it's never round-tripped back to the browser to be edited. */
 export async function saveTenantSsoConfig(tenantKey: string, input: {
   enabled: boolean; issuerUrl?: string; clientId?: string; clientSecret?: string; realm?: string;
-  allowJit?: boolean; jitRole?: string | null; acceptIdpMfa?: boolean;
-}): Promise<{ endsSessions: boolean } | void> {
+}): Promise<void> {
   await assertControlManager("change the workspace's single sign-on");
   assertNotActing("change single sign-on");
   const caller = await requireUser();
@@ -835,30 +834,11 @@ export async function saveTenantSsoConfig(tenantKey: string, input: {
   assertCanActOnTenant(eff, tenantKey);
   const target = await resolveTenantByKey(tenantKey);
   if (!target) throw new CmsError("Unknown workspace", 404);
-  // C4 step 7: webx-control keeps this workspace's provider; Strapi's old SSO settings stay as they were, for a rollback
+  // C4 step 7 review: where webx-control keeps the workspace's sign-in, its provider is an operator's there. An administrator who picks
+  // the provider and adds an existing account can have the provider vouch for that person and act as them (their second factor, their
+  // codes); a provider set wrong locks every administrator out. Strapi's old SSO settings stay as they were, for a rollback
   if (await switchedMode(tenantKey)) {
-    const cs = await managerOf(tenantKey, "change the workspace's single sign-on");
-    if (input.enabled === false) throw new CmsError("This workspace signs in through webx-control: an operator switches that off (its mode), not this screen.", 400);
-    const change: SettingsChange = {};
-    if (input.issuerUrl !== undefined && input.issuerUrl !== "") {
-      try { new URL(input.issuerUrl); } catch { throw new CmsError("Issuer URL must be a valid URL", 400); }
-      if (issuerIsDiscoveryAddress(input.issuerUrl)) throw new CmsError("The issuer URL is the provider's own address, not its /.well-known/ document", 400);
-      try { await assertIssuerHostIsPublic(input.issuerUrl); } catch { throw new CmsError("Issuer URL must not point at an internal/private address", 400); }
-      change.issuer = input.issuerUrl;
-    }
-    if (input.clientId) change.clientId = input.clientId;
-    if (input.clientSecret) change.clientSecret = input.clientSecret;
-    if (typeof input.allowJit === "boolean") change.allowJit = input.allowJit;
-    if (input.jitRole !== undefined) change.jitRole = input.jitRole || null;
-    if (typeof input.acceptIdpMfa === "boolean") change.acceptIdpMfa = input.acceptIdpMfa;
-    const before = await viaBroker((b) => b.settings(tenantKey));
-    await viaBroker((b) => b.saveSettings(tenantKey, cs.token, change));
-    await writeAudit("sso_config_update", TENANT_UID, target.documentId ?? target.id, caller, tenantKey);
-    // a new provider ends the sessions made with the old one, the administrator's own included (webx-control, put_policy): this one is
-    // forgotten here at once; others are refused within the 30-second check (D16)
-    const endsSessions = Boolean(change.issuer && change.issuer !== before?.issuer);
-    if (endsSessions) identityWiring()?.status.forget(cs.sid);
-    return { endsSessions };
+    throw new CmsError("This workspace signs in through webx-control: its provider is set by an operator there.", 409);
   }
   if (input.enabled) {
     if (!input.issuerUrl || !input.clientId) throw new CmsError("Issuer URL and Client ID are required to enable SSO", 400);
@@ -950,6 +930,7 @@ export async function saveMfaRequirement(mfaRequired: boolean): Promise<void> {
   if (await switchedMode(eff.key)) {
     const cs = await managerOf(eff.key, "change whether the workspace requires a second factor");
     const saved = await viaBroker((b) => b.saveSettings(eff.key, cs.token, { mfaRequired }));
+    invalidateTenantCache(); // the row as it is now: what is written back is the whole of `features` (C4 step 7 review)
     const row = await resolveTenantByKey(eff.key);
     if (!row) throw new CmsError("Unknown workspace", 404);
     const security: SecurityFeatures = { mfaRequired, mfaRequiredAt: mfaRequired ? saved.mfaRequiredAt ?? new Date().toISOString() : undefined };
@@ -989,7 +970,11 @@ export async function mfaEnforcementStatus(): Promise<{ required: boolean; enrol
   const caller = await requireUser();
   const enrolled = await isMfaEnabled(caller.email || "").catch(() => false);
   const eff = await resolveEffectiveTenant(caller.email);
-  const sec = eff && !eff.sso?.enabled ? securityOf(eff) : {};
+  // C4 step 7 review: where webx-control keeps the workspace's sign-in its requirement is webx-control's, whatever the provider
+  const fromControl = eff ? await controlSettings(eff.key).catch(() => null) : null;
+  const sec: SecurityFeatures = fromControl
+    ? { mfaRequired: fromControl.mfaRequired, mfaRequiredAt: fromControl.mfaRequiredAt ?? undefined }
+    : eff && !eff.sso?.enabled ? securityOf(eff) : {};
   if (!sec.mfaRequired || enrolled) return { required: Boolean(sec.mfaRequired), enrolled, deadline: null, overdue: false };
   const since = sec.mfaRequiredAt ? Date.parse(sec.mfaRequiredAt) : Date.now();
   const deadline = new Date(since + MFA_GRACE_DAYS * 86_400_000).toISOString();
@@ -1492,7 +1477,7 @@ export async function confirmMfaEnrollment(code: string): Promise<{ recoveryCode
   const cs = await controlSessionOrRefuse();
   if (cs) {
     const r = await viaBroker((b) => b.mfa(cs.token, "confirm", { code: String(code || "") }));
-    if (typeof r?.accessToken === "string") await replaceAccessToken(cs.sid, r.accessToken);
+    if (typeof r?.accessToken === "string") await replaceAccessToken(cs.sid, r.accessToken, r.absoluteExpiresAt);
     return { recoveryCodes: Array.isArray(r?.recoveryCodes) ? r.recoveryCodes : [] };
   }
   const user = await requireUser();
@@ -1521,7 +1506,7 @@ export async function disableMfa(password: string, code?: string): Promise<void>
   if (cs) {
     if (!code) throw new CmsError("A code from your authenticator, or a recovery code, is needed to switch it off.", 400);
     const r = await viaBroker((b) => b.mfa(cs.token, "disable", { code }));
-    if (typeof r?.accessToken === "string") await replaceAccessToken(cs.sid, r.accessToken);
+    if (typeof r?.accessToken === "string") await replaceAccessToken(cs.sid, r.accessToken, r.absoluteExpiresAt);
     else identityWiring()?.status.forget(cs.sid);
     return;
   }
@@ -1833,7 +1818,7 @@ export function lockedTenantFields(data?: Record<string, any>): string[] {
  * generic route any member, a custom role's holder too, could rewrite their own workspace's roster, assignments, SSO settings and agent
  * policy (the write runs on the scheduler's credential), past every check of those screens, and in a workspace whose people webx-control
  * keeps, past webx-control. A whole form saved back with them unchanged passes. */
-const TENANT_GOVERNED_FIELDS = ["adminEmails", "customRoleAssignments", "sso", "engine", "key"];
+const TENANT_GOVERNED_FIELDS = ["adminEmails", "customRoleAssignments", "sso", "engine", "key", "domains", "active"];
 const TENANT_GOVERNED_FEATURES = ["security", "agent"];
 function stableJson(v: any): string {
   if (Array.isArray(v)) return "[" + v.map(stableJson).join(",") + "]";
@@ -1893,11 +1878,18 @@ async function assertBookkeepingWriteAllowed(uid: string, id: string | null, eff
     if (eff && (eff.customRoleAssignments || {})[(user.email || "").toLowerCase()]) {
       throw new CmsError("Only a workspace administrator can change field access policy.", 403);
     }
+    // C4 step 7 review: from a workspace whose people webx-control keeps, only its administrator signed in through it (D22)
+    if (eff && (await switchedMode(eff.key))) await managerOf(eff.key, "change field access policy");
     return;
   }
   if (!eff) return; // unscoped super admin — allowed, same exemption as everywhere else in this file
   if (uid === TENANT_UID) {
-    if (id && id !== String(eff.documentId ?? eff.id)) throw new CmsError("Cross-tenant operation not permitted", 403);
+    // C4 step 7 review: a workspace is created and removed by an operator. A member who removed their own workspace's row was on no
+    // roster afterwards, and was taken for an operator
+    if (!id || data === undefined) throw new CmsError("Workspaces are created and removed by an operator.", 403);
+    if (id !== String(eff.documentId ?? eff.id)) throw new CmsError("Cross-tenant operation not permitted", 403);
+    // where webx-control keeps the workspace's people, its settings are its administrator's, signed in through webx-control (D22)
+    if (await switchedMode(eff.key)) await managerOf(eff.key, "change the workspace's settings");
     const locked = lockedTenantFields(data);
     if (locked.length) throw new CmsError(`Cannot set ${locked.join(", ")} directly — billing state is managed by checkout/webhooks, not editable here.`, 403);
     const governedChanges = await governedTenantChanges(eff, data);
@@ -2007,7 +1999,31 @@ async function currentUser(): Promise<CurrentUser | null> {
     if (cs.scope !== "full") throw new CmsError("This workspace requires a second factor: set one up first.", 403);
     return controlUser(cs);
   }
-  return (await activeAdapter()).auth.me();
+  const me = await (await activeAdapter()).auth.me();
+  if (!me || me.isSuperAdmin) return me;
+  // C4 step 7 review: only the engine's own super admin (the scheduler, an operator) acts with no workspace. Anyone else on no roster
+  // used to be taken for one: a member who deleted their workspace's row through the generic route, or someone taken off a roster
+  // while their session lived, then acted on every workspace
+  const { byEmail, byKey } = await refreshTenantCache();
+  if (byKey.size === 0) throw new CmsError("The workspace list cannot be read.", 503);
+  const eff = me.email ? byEmail.get(me.email.toLowerCase()) : undefined;
+  if (!eff) throw new CmsError("This account belongs to no workspace.", 403);
+  // and where webx-control keeps the workspace's people, managing it is for an administrator signed in through it (D22), never this way
+  if (await mayBeSwitched(eff.key)) me.manages = false;
+  return me;
+}
+
+/** Whether a workspace signs in through webx-control, for who sees what (not where a change goes, which switchedMode asks each time):
+ * remembered 30 seconds, and taken as yes when webx-control cannot be asked (the stricter answer). */
+const modeSeen = new Map<string, { at: number; switched: boolean }>();
+async function mayBeSwitched(tenantKey: string): Promise<boolean> {
+  const hit = modeSeen.get(tenantKey);
+  if (hit && Date.now() - hit.at < 30_000) return hit.switched;
+  let switched: boolean;
+  try { switched = (await workspaceMode(tenantKey)) !== "legacy"; } catch { return true; }
+  if (modeSeen.size > 5000) modeSeen.clear();
+  modeSeen.set(tenantKey, { at: Date.now(), switched });
+  return switched;
 }
 
 // C4 step 6: who a person signed in through webx-control is to the rest of Studio. Their id and roles are the engine's account
@@ -2168,8 +2184,17 @@ async function addControlMember(target: Tenant, mode: "both" | "control", input:
   if (!CONTROL_ROLES.includes(role)) throw new CmsError(`The role must be one of ${CONTROL_ROLES.join(", ")}, or a custom role.`, 400);
   await assertCustomRoleOf(target.key, customRole);
   const members = await viaBroker((b) => b.members(target.key));
-  if (!members.some((m) => m.email === email) && seatLimitExceeded(target.plan, members.length)) {
+  const already = members.some((m) => m.email === email);
+  if (!already && seatLimitExceeded(target.plan, members.length)) {
     throw new CmsError(`This workspace has reached its ${planLimit(target.plan).seats}-seat plan limit — upgrade to add more users.`, 403);
+  }
+  // C4 step 7 review: an engine account that is not already this workspace's (a Super Admin, the scheduler, someone on another
+  // workspace's roster) is an operator's to add. Strapi gives an e-mail one workspace, so putting it on this roster moves it here:
+  // the scheduler or an operator would be narrowed to this workspace, another workspace's member taken from it
+  const account = await withEngineAdapter("strapi", (a) => a.auth.findUserByEmail(email));
+  const onThisRoster = (target.adminEmails || []).some((e) => e.toLowerCase() === email);
+  if (account && !already && (account.roles.some(isEngineSuperRole) || !onThisRoster)) {
+    throw new CmsError("This person already has an account that is not only this workspace's: an operator adds them.", 409);
   }
   const firstname = String(input.firstname || "").trim();
   const lastname = String(input.lastname || "").trim();
@@ -2220,7 +2245,12 @@ async function removeEngineAccountIfUnlisted(engine: "strapi" | "wordpress", ema
  * written next to Strapi's for a workspace that signs in through webx-control, by the same document id. */
 async function mirrorCustomRole(op: "save" | "remove", row: { documentId?: string; tenantKey?: string; roleKey?: string; name?: string; permissions?: any }): Promise<void> {
   const cfg = controlAuditConfig();
-  if (!cfg || !row.documentId) return;
+  if (!cfg) {
+    // C4 step 7 review: not silently. The engines read this copy from step 8; tools/migrate-users.mjs makes it again before then
+    console.warn("[governance] webx-control's copy of custom roles is not kept: set WEBX_CONTROL_SERVICE_TOKEN");
+    return;
+  }
+  if (!row.documentId) return;
   const at = (path: string, init: RequestInit) => fetch(cfg.baseUrl + path, {
     ...init, cache: "no-store", signal: AbortSignal.timeout(8000),
     headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
@@ -2412,6 +2442,8 @@ export async function saveAgentPolicy(tenantKey: string, input: AgentTenantSetti
   }
   const target = await resolveTenantByKey(tenantKey);
   if (!target) throw new CmsError("Unknown workspace", 404);
+  // C4 step 7 review: where webx-control keeps the workspace's people, only its administrator signed in through it (D22)
+  if (await switchedMode(tenantKey)) await managerOf(tenantKey, "change the assistant's policy");
   if (!isAgentLevel(input.level)) throw new CmsError("Invalid autonomy level", 400);
   const features = {
     ...(target.features || {}),
@@ -2981,7 +3013,8 @@ async function checkOwner(row: OwnedRow) {
   if (verdict.ok && inControl) {
     const m = inControl.member;
     const writes = AGENT_LEVEL_RANK[row.requiredLevel as AgentLevel] >= AGENT_LEVEL_RANK.draft;
-    if (!m || m.disabled || (writes && !m.superAdmin && m.role !== "admin" && m.role !== "editor")) verdict = { ok: false, reason: "owner_revoked" };
+    // R7 too (C4 step 7 review): an owner past the workspace's second-factor deadline without one waits, as webx-control's job tokens do
+    if (!m || m.disabled || m.mfaOverdue || (writes && !m.superAdmin && m.role !== "admin" && m.role !== "editor")) verdict = { ok: false, reason: "owner_revoked" };
   }
   return { tenant, engine, user, verdict };
 }
@@ -3505,6 +3538,8 @@ export const governed = {
       if (!CONTROL_ROLES.includes(role)) throw new CmsError(`The role must be one of ${CONTROL_ROLES.join(", ")}.`, 400);
       const customRole = input.customRole || null;
       await assertCustomRoleOf(tenantKey, customRole);
+      // a member's role: adding someone goes through create, with its seat limit and checks (C4 step 7 review)
+      if (!(await viaBroker((b) => b.member(tenantKey, email)))?.role) throw new CmsError("Not a member of this workspace", 404);
       const { member } = await viaBroker((b) => b.saveMember(tenantKey, email, cs.token, { role, customRole }));
       forgetIfOwn(cs, member.email);
       await mirrorMemberIn(target, mode, { email: member.email, firstname: "", lastname: "", role, customRole });
@@ -3526,8 +3561,11 @@ export const governed = {
       const mode = await switchedMode(tenantKey);
       if (mode) {
         const cs = await managerOf(tenantKey, "remove people");
-        if (!(await viaBroker((b) => b.removeMember(tenantKey, email, cs.token)))) throw new CmsError("Not a member of this workspace", 404);
+        const removed = await viaBroker((b) => b.removeMember(tenantKey, email, cs.token));
         forgetIfOwn(cs, email);
+        // C4 step 7 review: when webx-control no longer has them (a removal whose Strapi half failed), Strapi is still brought in step
+        const inStrapi = (target.adminEmails || []).some((e) => e.toLowerCase() === email) || Boolean((target.customRoleAssignments || {})[email]);
+        if (!removed && !inStrapi) throw new CmsError("Not a member of this workspace", 404);
         const accountDeleted = await mirrorMemberOut(target, email);
         await writeAudit("remove_user", "admin::user", email, caller, tenantKey);
         return { removed: true, accountDeleted };
@@ -3606,12 +3644,12 @@ export const governed = {
     // custom-role view check and any eff-based filter for every bookkeeping
     // type's reads. activeAdapter() here always reflects the genuine
     // ambient session, bookkeeping override or not.
-    const user = await currentUser();
-    const eff = user ? await resolveEffectiveTenant(user.email) : null;
-    if (user) {
-      const crp = await resolveCustomRolePermissions(user, eff, uid);
-      if (crp && !crp.view) throw new CmsError("Your role does not permit viewing this content", 403);
-    }
+    // C4 step 7 review: someone (a session the engine turned down used to read on as "nobody", unscoped, which for the bookkeeping
+    // types meant every workspace's rows on the scheduler's credential)
+    const user = await requireUser();
+    const eff = await resolveEffectiveTenant(user.email);
+    const crp = await resolveCustomRolePermissions(user, eff, uid);
+    if (crp && !crp.view) throw new CmsError("Your role does not permit viewing this content", 403);
     return withContentAdapter(uid, async (cms) => {
       if (WP_SCOPED.has(uid)) {
         // No "eff -> pass through unfiltered" fallthrough — found live: a
@@ -3740,14 +3778,12 @@ export const governed = {
     // See governed.list's own comment just above on why this is resolved
     // via activeAdapter() and not the (possibly bookkeeping-overridden) `cms`
     // the withContentAdapter callback receives.
-    const user = await currentUser();
-    const eff = user ? await resolveEffectiveTenant(user.email) : null;
-    if (user) {
-      const crp = await resolveCustomRolePermissions(user, eff, uid);
-      // Checked before the fetch below — a denied caller shouldn't pay for
-      // (or receive the response of) a read they're not allowed to make.
-      if (crp && !crp.view) throw new CmsError("Your role does not permit viewing this content", 403);
-    }
+    const user = await requireUser(); // someone (C4 step 7 review, as in list)
+    const eff = await resolveEffectiveTenant(user.email);
+    const crp = await resolveCustomRolePermissions(user, eff, uid);
+    // Checked before the fetch below — a denied caller shouldn't pay for
+    // (or receive the response of) a read they're not allowed to make.
+    if (crp && !crp.view) throw new CmsError("Your role does not permit viewing this content", 403);
     return withContentAdapter(uid, async (cms) => {
       let result: any;
       try {

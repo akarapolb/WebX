@@ -21,7 +21,6 @@ export default function SsoSettings() {
   // C4 step 7: a workspace that signs in through webx-control keeps its provider there (its mode is an operator's), and has its own
   // callback address
   const [control, setControl] = useState<{ mode: string; callbackPath: string } | null>(null);
-  const [acceptIdpMfa, setAcceptIdpMfa] = useState(false);
   const tenant = currentKey && currentKey !== "workspace" ? currentKey : "";
 
   useEffect(() => {
@@ -34,7 +33,6 @@ export default function SsoSettings() {
           setEnabled(Boolean(j.enabled)); setIssuerUrl(j.issuerUrl || ""); setClientId(j.clientId || "");
           setHasSecret(Boolean(j.hasSecret));
           setControl(j.managedBy === "control" ? { mode: j.mode, callbackPath: j.callbackPath } : null);
-          setAcceptIdpMfa(Boolean(j.acceptIdpMfa));
         }
       })
       .catch(() => {})
@@ -46,13 +44,10 @@ export default function SsoSettings() {
     try {
       const r = await fetch("/api/cms/sso?tenant=" + encodeURIComponent(tenant), {
         method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(control
-          ? { enabled: true, issuerUrl, clientId, clientSecret: clientSecret || undefined, acceptIdpMfa }
-          : { enabled, issuerUrl, clientId, clientSecret: clientSecret || undefined }),
+        body: JSON.stringify({ enabled, issuerUrl, clientId, clientSecret: clientSecret || undefined }),
       });
       const j = await r.json().catch(() => ({}));
-      setMsg(r.ok ? { t: t(j?.endsSessions ? "sso.endsSessions" : "sso.saved"), ok: true } : { t: j.error || "Save failed", ok: false });
-      if (r.ok && j?.endsSessions) setTimeout(() => window.location.assign("/login?tenant=" + encodeURIComponent(tenant)), 2500);
+      setMsg(r.ok ? { t: t("sso.saved"), ok: true } : { t: j.error || "Save failed", ok: false });
       if (r.ok) { setClientSecret(""); if (clientSecret) setHasSecret(true); }
     } catch { setMsg({ t: "Cannot reach the backend.", ok: false }); }
     finally { setSaving(false); }
@@ -71,7 +66,7 @@ export default function SsoSettings() {
       <div className="vh">
         <div><h1>{t("nav.sso")}</h1><p>{t("sso.sub")}</p></div>
         <div className="vh-act">
-          <button className="btn btn--p" onClick={save} disabled={saving || loading || !tenant}>
+          <button className="btn btn--p" onClick={save} disabled={saving || loading || !tenant || Boolean(control)} hidden={Boolean(control)}>
             <Icon name="lock" />{saving ? t("sso.saving") : t("sso.save")}
           </button>
         </div>
@@ -92,22 +87,16 @@ export default function SsoSettings() {
           )}
 
           <label style={lbl}>{t("sso.issuer")}</label>
-          <input className="rv-assignee" style={{ width: "100%" }} type="text" value={issuerUrl}
+          <input className="rv-assignee" style={{ width: "100%" }} type="text" value={issuerUrl} readOnly={Boolean(control)}
             onChange={(e) => setIssuerUrl(e.target.value)} placeholder="https://keycloak.example.com/realms/your-realm" />
 
           <label style={lbl}>{t("sso.clientId")}</label>
-          <input className="rv-assignee" style={{ width: "100%" }} type="text" value={clientId}
+          <input className="rv-assignee" style={{ width: "100%" }} type="text" value={clientId} readOnly={Boolean(control)}
             onChange={(e) => setClientId(e.target.value)} placeholder="webx-studio" />
 
           <label style={lbl}>{t("sso.clientSecret")}</label>
-          <input className="rv-assignee" style={{ width: "100%" }} type="password" value={clientSecret}
+          <input className="rv-assignee" style={{ width: "100%" }} type="password" value={clientSecret} readOnly={Boolean(control)}
             onChange={(e) => setClientSecret(e.target.value)} placeholder={hasSecret ? t("sso.clientSecretSaved") : "••••••••"} />
-
-          {control && (
-            <label style={{ display: "flex", alignItems: "center", gap: 9, cursor: "pointer", fontSize: 13, color: "var(--ink2)", marginTop: 12 }}>
-              <input type="checkbox" checked={acceptIdpMfa} onChange={(e) => setAcceptIdpMfa(e.target.checked)} data-testid="sso-accept-idp-mfa" /> {t("sso.acceptIdpMfa")}
-            </label>
-          )}
 
           <label style={lbl}>{t(control ? "sso.redirectUriOwn" : "sso.redirectUri")}</label>
           <div className="mono" style={{

@@ -7,23 +7,32 @@ import { isMfaEnabled, rosterTenantKeyOf } from "@/lib/cms/governance";
 import { clearControlCookies, endCurrentControlSession, identity } from "@/lib/identity";
 
 /** C4 step 6, WEBX_CONTROL_IDENTITY=control: a member of a workspace that signs in only through webx-control (its mode is
- * "control") may not use the old password sign-in. Decided before the password is tried, and refused when webx-control cannot
- * be asked (it is then the one that decides). A person on no workspace's roster (a super admin) keeps the old way until it is
- * retired (step 11). */
+ * "control") may not use the old password sign-in. C4 step 7 review, in any workspace that signs in through webx-control ("both"
+ * too): someone whose second factor is kept there, or who is past the workspace's second-factor deadline without one, may not
+ * either: the password sign-in can check neither (it asks Strapi's own factor, and only shows the requirement), so it would get
+ * around both. Decided before the password is tried, and refused when webx-control cannot be asked (it is then the one that
+ * decides). A person on no workspace's roster (a super admin) keeps the old way until it is retired (step 11). */
 async function passwordRefusedFor(email: string): Promise<NextResponse | null> {
   const w = identity();
-  if (!w || w.cfg.mode !== "control") return null;
+  if (!w) return null;
   const unavailable = () => NextResponse.json({ error: "Sign-in is temporarily unavailable — please try again shortly." }, { status: 503 });
+  const refuse = (error: string, reason: string, tenant: string) => NextResponse.json({ error, tenant, reason }, { status: 403 });
   // the workspace list has to be read for this: when it cannot be, nobody is let in by password (C4 step 6 review: an empty list
   // read as "on no workspace's roster", which let everyone in)
   let key: string | null;
   try { key = await rosterTenantKeyOf(String(email)); } catch { return unavailable(); }
   if (!key) return null;
   let ws;
-  try { ws = await w.broker.workspace(key); }
+  try { ws = await w.broker.settings(key); }
   catch { return unavailable(); }
-  if (ws?.mode !== "control") return null;
-  return NextResponse.json({ error: "This workspace signs in with your organisation's account.", tenant: key, reason: "legacy_password_refused" }, { status: 403 });
+  if (ws?.mode !== "both" && ws?.mode !== "control") return null;
+  if (w.cfg.mode === "control" && ws.mode === "control") return refuse("This workspace signs in with your organisation's account.", "legacy_password_refused", key);
+  let m;
+  try { m = await w.broker.member(key, String(email)); }
+  catch { return unavailable(); }
+  if (m?.mfaEnrolled) return refuse("Your second factor is kept with your organisation's sign-in: sign in with your organisation's account.", "second_factor_elsewhere", key);
+  if (m?.mfaOverdue) return refuse("This workspace requires a second factor: sign in with your organisation's account to set one up.", "mfa_required", key);
+  return null;
 }
 
 export async function POST(req: Request) {
@@ -54,7 +63,7 @@ export async function POST(req: Request) {
     if (wpEmail) {
       const refused = await passwordRefusedFor(wpEmail);
       if (refused) return refused;
-    } else if (identity()?.cfg.mode === "control") {
+    } else if (identity()) {
       return NextResponse.json({ error: "This account has no e-mail address to check its workspace's sign-in by." }, { status: 403 });
     }
     await endCurrentControlSession();

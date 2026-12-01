@@ -325,16 +325,16 @@ try {
   const added = await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", lea, { role: "author", name: "Kim" });
   check("the administrator adds someone: 201", added.status === 201 && added.json.data.role === "author" && added.json.data.name === "Kim");
   check("changes their role: 200", (await asPerson("PUT", "/internal/tenants/dga/members/kim@example.org", lea, { role: "editor" })).json.data.role === "editor");
-  // root is dga's other admin (and a super admin): with him an editor there, lea is the last administrator
-  check("makes another admin an editor", (await asPerson("PUT", "/internal/tenants/dga/members/root@example.org", lea, { role: "editor" })).json.data.role === "editor");
-  check("and cannot step down as the last administrator", reason(await asPerson("PUT", "/internal/tenants/dga/members/lea@example.org", lea, { role: "editor" })) === "last_admin");
-  await asPerson("PUT", "/internal/tenants/dga/members/root@example.org", lea, { role: "admin" });
+  // root is an admin of dga too, but a super admin: his memberships are an operator's, and he does not count as dga's administrator
+  check("a super admin's membership is an operator's", reason(await asPerson("PUT", "/internal/tenants/dga/members/root@example.org", lea, { role: "editor" })) === "operator_required");
+  check("and lea cannot step down as the last administrator", reason(await asPerson("PUT", "/internal/tenants/dga/members/lea@example.org", lea, { role: "editor" })) === "last_admin");
+  check("nor add someone who belongs to another workspace (an operator does)", reason(await asPerson("PUT", "/internal/tenants/dga/members/new@example.org", lea, { role: "viewer" })) === "operator_required");
   check("takes someone out: 200, then 404", (await asPerson("DELETE", "/internal/tenants/dga/members/kim@example.org", lea)).status === 200 && (await asPerson("DELETE", "/internal/tenants/dga/members/kim@example.org", lea)).status === 404);
   check("the account stays, with no workspace", (await call("GET", "/admin/users/kim@example.org", ADMIN)).json.data.memberships.length === 0);
   check("each change is in the audit table under the administrator's address", (await audit("action:eq:member_added")).some((r) => r.adminEmail === "kim@example.org" && r.actor === "lea@example.org") && (await audit("action:eq:member_removed")).some((r) => r.actor === "lea@example.org"));
   const req = await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mfaRequired: true });
   check("the administrator requires a second factor", req.status === 200 && req.json.data.mfaRequired === true && typeof req.json.data.mfaRequiredAt === "string");
-  check("but not the mode, which is an operator's", req.status === 200 && reason(await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mode: "control" })) === "bad_request" && (await call("GET", "/internal/tenants/dga/settings", AUTH)).json.data.mode === "both");
+  check("but not the mode or the provider, which are an operator's", req.status === 200 && reason(await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mode: "control" })) === "bad_request" && reason(await asPerson("PUT", "/internal/tenants/dga/settings", lea, { issuer: "https://evil.example/realms/x" })) === "bad_request" && (await call("GET", "/internal/tenants/dga/settings", AUTH)).json.data.issuer === DGA);
   await asPerson("PUT", "/internal/tenants/dga/settings", lea, { mfaRequired: false });
   await call("PUT", "/admin/tenants/legacy-ws/identity", ADMIN, { mode: "legacy" });
   check("a workspace still on legacy keeps its people in its engine: 409", reason(await call("GET", "/internal/tenants/legacy-ws/members", AUTH)) === "workspace_legacy" && (await call("GET", "/internal/tenants/legacy-ws/settings", AUTH)).json.data.mode === "legacy");
