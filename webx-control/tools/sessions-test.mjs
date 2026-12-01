@@ -112,6 +112,8 @@ try {
   check("and read back: verified e-mail required, nobody made on the spot", got.json.data.issuer === DGA && got.json.data.mode === "both" && got.json.data.requireVerifiedEmail === true && got.json.data.allowJit === false);
   check("settings with only a provider are legacy, the default", (await call("PUT", "/admin/tenants/nsm/identity", ADMIN, { issuer: DGA })).status === 201 && (await call("GET", "/admin/tenants/nsm/identity", ADMIN)).json.data.mode === "legacy");
   check("both and control need a provider and a client", (await call("PUT", "/admin/tenants/nsm/identity", ADMIN, { mode: "both", issuer: DGA })).status === 400 && (await call("PUT", "/admin/tenants/nsm/identity", ADMIN, { mode: "control", clientId: "x" })).status === 400);
+  check("a provider given by its discovery document's address is refused (an OIDC mix-up: that document could claim another provider)",
+    (await call("PUT", "/admin/tenants/dga/identity", ADMIN, { issuer: "https://idp.example/x/.well-known/openid-configuration" })).status === 400);
   check("a provider that is not an https URL is refused, and making people on the spot needs a role", (await call("PUT", "/admin/tenants/dga/identity", ADMIN, { issuer: "http://idp.example" })).status === 400 && (await call("PUT", "/admin/tenants/dga/identity", ADMIN, ws(DGA, { allowJit: true }))).status === 400 && (await call("PUT", "/admin/tenants/dga/identity", ADMIN, ws(DGA, { allowJit: true, jitRole: "admin" }))).status === 400);
   await putUser("ann@example.org", ANN());
   await putUser("bob@example.org", { name: "Bob", memberships: [{ tenantKey: "pea", role: "admin" }] });
@@ -160,6 +162,8 @@ try {
   check("a second subject for a linked e-mail is refused", stranger.status === 403 && reason(stranger) === "subject_changed");
   const st = await status(sid1);
   check("the session reads back as active", st.status === 200 && st.json.data.active === true && st.json.data.tenantKey === "dga");
+  check("and who the session is now: the user id, and in its workspace the role, custom role and super-admin flag (Studio compares them with the token)",
+    st.json.data.uid === claims1.uid && st.json.data.role === "editor" && st.json.data.crole === null && st.json.data.sa === false, JSON.stringify(st.json.data));
   check("with the workspaces the person may move it to (Studio's switcher): their memberships, with roles",
     Array.isArray(st.json.data.workspaces) && st.json.data.workspaces.some((w) => w.key === "dga" && w.role === "editor") && st.json.data.workspaces.every((w) => typeof w.key === "string"), JSON.stringify(st.json.data.workspaces));
 

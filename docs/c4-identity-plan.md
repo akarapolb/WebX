@@ -518,8 +518,8 @@ step 9 (WordPress) and a review of this step.** What was built (`webx-studio`), 
   another tab), scope or second factor (R12); one refresh at a time per refresh token in a process. The caches are one per process, not
   per module: Next bundles route handlers and pages apart, and a logout has to be seen by the pages at once.
 - Cookies: `webx_cs` (access token, every page, `Lax`), `webx_cr` (refresh token, `Path=/api/auth`, `Strict`: the step-0 item left for
-  here), `webx_cp` (only the opaque id of a sign-in waiting for its code, `/api/auth`, `Strict`); httpOnly, `__Host-`/`__Secure-` in
-  production. They last until the session's own end, so a page whose access token has run out goes through `/auth/resume`, which
+  here), `webx_cp` (only the opaque id of a sign-in waiting for its code, `Strict`; `Path=/` since the review below, so it can be
+  `__Host-`); httpOnly, `__Host-`/`__Secure-` in production. They last until the session's own end, so a page whose access token has run out goes through `/auth/resume`, which
   refreshes from a page of Studio's own (a `Strict` cookie is not sent on a navigation another site started) and comes back; three tries
   in a minute go to the sign-in page. No engine token reaches the browser, and the engine comes from the registry, not a cookie.
 - Routes: `sso/login` and `sso/callback` take a workspace whose mode is `both` or `control` to its provider as control keeps it (PKCE and
@@ -566,6 +566,60 @@ step 9 (WordPress) and a review of this step.** What was built (`webx-studio`), 
   refresh: a page load refreshes (the middleware), and SessionKeeper refreshes before expiry. The `__Host-` access cookie needs
   production on HTTPS, as the other cookies' `Secure` already did. A provider on a private address is refused in production, as for the old
   SSO; an operator's allowlist for an on-premises provider is a follow-up.
+
+**Code review of step 6, 2026-12-01.** Three reviewers who had not written the code read it apart from each other (tokens, the session
+check and cookies; the sign-in routes; what Studio lets such a session do), and proved most findings with tests on the real binary or a
+faked Strapi. They found one critical and four high, five medium and several low. Two were live before step 6 and are fixed for everyone;
+the rest needed a workspace in `both` or `control`, which none was. All are fixed, each with a test, and the reviewers' own proofs now fail:
+- *Critical.* Through the generic content routes such a session reached every Strapi type on the scheduler's credential, and Strapi narrows
+  only its workspace-scoped types: every workspace's MFA enrolments (TOTP secrets) and SSO credentials were readable and writable. **Such a
+  session now reaches only the scoped types and the bookkeeping Studio scopes itself** (`assertControlReachable`); anything else is a 403
+  before Strapi is asked.
+- *High, an OIDC mix-up.* With one callback address for every workspace and both ways in, a workspace whose (old) SSO an attacker set up
+  (sign-up is public) to a provider document claiming another workspace's provider could have a member's code exchanged at the attacker's
+  token endpoint and then finish that member's sign-in in the attacker's browser. **Each workspace signing in through control now has its own
+  callback address, `/api/auth/sso/callback/<key>`, registered at its provider, and an answer is taken only there, for a sign-in started
+  for that workspace; the shared address refuses control sign-ins; an issuer containing `/.well-known/` is refused by Studio, the old SSO's
+  settings and control** (that is what let the document claim another provider: openid-client fetches such a URL as given and does not
+  compare the issuer it declares). The old SSO keeps its shared address, where a provider that sends `iss` (RFC 9207; Keycloak does)
+  stops the same attack.
+- *High.* A second look at the session in the middle of a request that came back empty fell back to the old rules: the proxy forwarded the
+  scheduler's credential without the session's limits (another workspace's branding, unnarrowed `console/context`), and governance treated a
+  person on no Strapi roster as unscoped. **A request with a control cookie whose session is not good is now a 401 everywhere**
+  (`controlSessionOrRefuse`, `engineAuth`), and the proxy looks at the session once.
+- *High.* The proxy's `uploads/*` rule let `uploads/..%2Fapi%2Fconsole%2Fexport` through, which fetch resolved to any Strapi path (with the
+  scheduler's credential, every workspace's form export). **Each segment is now letters, digits and a few marks, never `.` or `..`, and the
+  URL asked for must be the path given.**
+- *High, live before step 6.* A list filter's field and operator, and `sort` and `status`, were pasted into Strapi's query string, so an
+  operator such as `eq]=x&filters[tenant][key][$eq]=other...` added a second workspace condition, the duplicate-filter shape that returned two
+  workspaces' rows, on bookkeeping reads that run on the scheduler's credential. **They are now checked against fixed shapes (400 otherwise)
+  and encoded** (`lib/cms/strapi.ts` buildQuery).
+- *Medium, live before step 6.* The check of where a sign-in returns to tested the text before the URL parser resolved it:
+  `/.//evil.example` became `//evil.example`, another host, after an old SSO sign-in or on `/auth/resume`. **One check
+  (`lib/safePath.ts`), on the path as resolved, now serves the routes and both pages.**
+- *Medium.* `__Secure-` cookies can be set from a sibling subdomain (with `Domain=parent`): a planted refresh cookie put someone else's session
+  into the browser, and a planted pending sign-in finished someone else's sign-in there. **A refresh is now taken only for the session the
+  access cookie (host-only, `__Host-`) names, and the pending sign-in and pending-code cookies are `__Host-` (`Path=/`) in production.**
+- *Medium.* Releases and menu items (what the public site shows) and background jobs that write skipped the write rule, and anyone could
+  change the workspace's settings, field policies and custom roles. **Releases and menu items now need the write rule, so do jobs at the
+  draft levels, and the workspace's settings, field policies, custom roles, people, SSO, its MFA requirement and the assistant's policy
+  need an admin without a custom role (D22, for these sessions now; engine sessions keep today's rule until step 7).**
+- *Medium.* Logout said "signed out" while the session lived on when the access cookie could not be checked (a rotated key), and kept the
+  cookies with the switch off; signing in again cleared the old session's cookies without ending it. **The refresh token now proves the
+  session when the access cookie cannot, logout answers 502 when a session may still be alive, the cookies go whatever the switch says, and
+  every sign-in ends the session the browser had.**
+- *Low:* a status check on its way when a session was forgotten put the old answer back for 30 s (now a generation per session, the time
+  taken when asked, a clock that only goes forward); two seconds after a refresh the old refresh token got the new one (now shared only while
+  on its way); a token was not compared with the session's person, role, custom role and super-admin flag (control's status now says them,
+  and Studio compares, as control's own check does); a signature written with other unused bits passed (now refused, as control does); the
+  password refusal let everyone in when the workspace list could not be read and skipped WordPress accounts (now a 503, and checked by the
+  account's e-mail); `listRoles` for a named workspace had no check (now the caller's own); the resume page and refresh signed people out
+  when control was briefly down (now retried, and the cookies kept on any 5xx).
+- Proof, beyond the counts above: `tests/identity.test.ts` now 63, `tests/identity-flow.test.ts` 15 (an answer on the wrong workspace's
+  address, a planted refresh token, logout proved by the refresh token, signing in again); `npm test` 461. Of 24 deliberate breakages of
+  the fixes, 22 fail a test directly; the other two are second layers that each stop the same thing alone. The browser spec now waits for a
+  real expiry (CI's webx-control has `--token-ttl 60`). **Not changed:** Strapi itself does not refuse acting calls on types outside its
+  scoped set (background jobs make such calls for bookkeeping); Studio's allowlist is the guard until Strapi checks who is acting (step 8).
 
 **Step 7 - users, roles, SSO, sign-up, jobs on webx-control** (Studio).
 - `governed.auth.*` (`gov:2839-2959`), `assignCustomRole`, `listManageableTenants`, seat counts, `selfServeSignup`,

@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { resolveSsoRuntimeConfig, workspaceEngine } from "@/lib/cms/governance";
 import { buildAuthorizationRequest } from "@/lib/oidc";
 import { identity } from "@/lib/identity";
+import { controlCallbackUrl } from "@/lib/controlSignIn";
 import { SSO_PENDING_COOKIE, SSO_PENDING_TTL } from "@/lib/config";
 
 const back = (req: NextRequest, tenantKey: string, error: string) =>
@@ -35,7 +36,8 @@ export async function GET(req: NextRequest) {
       if (!ws.issuer || !ws.clientId) return back(req, tenantKey, "sso_disabled");
       let built: { url: string; codeVerifier: string; state: string; nonce?: string };
       try {
-        built = await buildAuthorizationRequest({ issuerUrl: ws.issuer, clientId: ws.clientId, clientSecret: ws.clientSecret || "" }, redirectUri, { nonce: true });
+        // this workspace's own callback address: a response is taken only there (lib/controlSignIn.ts: an OIDC mix-up)
+        built = await buildAuthorizationRequest({ issuerUrl: ws.issuer, clientId: ws.clientId, clientSecret: ws.clientSecret || "" }, controlCallbackUrl(tenantKey, req.url), { nonce: true });
       } catch {
         return back(req, tenantKey, "sso_failed");
       }

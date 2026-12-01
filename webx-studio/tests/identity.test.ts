@@ -45,7 +45,7 @@ let calls: Call[] = [];
 let controlDown = false;
 const statuses = new Map<string, Record<string, unknown>>();
 const live = (sid: string, over: Record<string, unknown> = {}) =>
-  statuses.set(sid, { sessionId: sid, active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, workspaces: [{ key: "dga", role: "editor" }, { key: "pea", role: "viewer" }], ...over });
+  statuses.set(sid, { sessionId: sid, active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, uid: "12", role: "editor", crole: null, sa: false, workspaces: [{ key: "dga", role: "editor" }, { key: "pea", role: "viewer" }], ...over });
 const TENANTS = [
   { key: "dga", name: "DGA", engine: "strapi", adminEmails: ["ann@dga.local"] },
   { key: "pea", name: "PEA", engine: "strapi", adminEmails: ["bob@pea.local"] },
@@ -241,7 +241,7 @@ describe("the key set", () => {
 // ---- is the session still good -------------------------------------------------------------------------------------
 
 describe("the session check", () => {
-  const good = { active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, workspaces: [] };
+  const good = { active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, uid: "12", role: "editor", crole: null, sa: false, workspaces: [] };
 
   it("asks webx-control at most every 30 seconds per session", async () => {
     let t = 0, n = 0;
@@ -372,7 +372,7 @@ describe("a request signed in through webx-control", () => {
   });
 
   it("a super admin's session is scoped too: they move the session to act elsewhere", async () => {
-    live("S16", { tenantKey: "pea" });
+    live("S16", { tenantKey: "pea", role: null, sa: true });
     await inRequest(cookie(mint(claims({ sid: "S16", tid: "pea", sa: true, superAdmin: true, role: null }))), async () => {
       assert.equal(await lib.gov.resolveRequestTenantKey(), "pea");
       await assert.rejects(lib.gov.resolveRequestTenantKey("dga"), (e: any) => e.status === 403);
@@ -409,7 +409,7 @@ describe("a request signed in through webx-control", () => {
 
   it("writes content only as someone both sides let write anything: an admin or editor whose Strapi account is an Editor (until step 8)", async () => {
     const refused = (what: RegExp) => (e: any) => e.status === 403 && what.test(e.message);
-    live("S40");
+    live("S40", { role: "viewer" });
     await inRequest(cookie(mint(claims({ sid: "S40", role: "viewer" }))), async () => {
       await assert.rejects(lib.gov.governed.create("api::article.article", { title: "x" }), refused(/cannot create content/));
       await assert.rejects(lib.gov.governed.update("api::article.article", "d1", { title: "x" }), refused(/cannot change content/));
@@ -479,7 +479,7 @@ describe("the Strapi proxy, for a session made by webx-control", () => {
     live("S32");
     const up = await call(`webx_cs=${mint(claims({ sid: "S32" }))}`, "POST", ["upload"], "", "x");
     assert.equal(up.status, 403);
-    live("S33");
+    live("S33", { role: "viewer" });
     const put = await call(`webx_cs=${mint(claims({ sid: "S33", role: "viewer" }))}`, "PUT", ["api", "console", "branding"], "", "{}");
     assert.equal(put.status, 403);
     assert.ok(!calls.some((c) => c.method === "PUT" || c.url.endsWith("/upload")), "nothing reached Strapi");
@@ -515,5 +515,168 @@ describe("where a sign-in goes back to", () => {
     for (const bad of ["//evil.example", "/\\evil.example", "https://evil.example/", "javascript:alert(1)", "", null, undefined]) {
       assert.equal(lib.id.safeNext(bad as any, base), "/dashboard", String(bad));
     }
+  });
+});
+
+// ---- the fixes from the step 6 review (2026-12-01): each test fails without its fix ------------------------------------------------
+
+describe("the step 6 review: queries, redirects and tokens", () => {
+  it("a list query names fields and operators from a fixed set, and refuses anything that would change the query", () => {
+    const bq = lib.cms.buildQuery;
+    assert.equal(bq({ filter: [{ field: "tenant.key", op: "eq", value: "a b&c" }], sort: "updatedAt:desc", status: "published", page: 2 }),
+      "?page=2&sort=updatedAt%3Adesc&status=published&filters[tenant][key][$eq]=a%20b%26c");
+    const bad: any[] = [
+      { filter: [{ field: "name", op: "eq]=x&filters[key][$eq]=pea&filters[x][$eq", value: "y" }] },
+      { filter: [{ field: "key][$eq]=pea&filters[x", op: "eq", value: "y" }] },
+      { sort: "title&filters[tenant][key][$eq]=pea" },
+      { status: "published&filters[tenant][key][$eq]=pea" },
+      { page: "1&x=y" },
+    ];
+    for (const q of bad) assert.throws(() => bq(q), (e: any) => e.status === 400, JSON.stringify(q));
+  });
+
+  it("where a sign-in goes back to is checked as the browser resolves it", () => {
+    const base = "https://studio.example.org/api/auth/sso/callback";
+    for (const bad of ["/.//evil.example/x", "/%2e//evil.example/x", "/a/..//evil.example/x", "/./\\evil.example"]) {
+      assert.equal(lib.id.safeNext(bad, base), "/dashboard", bad);
+    }
+    assert.equal(lib.id.safeNext("/content/./x?y=1", base), "/content/x?y=1");
+  });
+
+  it("a signature written differently from webx-control's encoding is refused (no malleable tokens)", async () => {
+    const token = mint(claims());
+    const [h, c, s] = token.split(".");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const i = alphabet.indexOf(s[s.length - 1]);
+    // 64 bytes in base64url end in a character whose low 4 bits are unused: another one with the same high bits decodes the same
+    const twin = alphabet[(i & ~15) | ((i + 1) & 15)];
+    assert.notEqual(twin, s[s.length - 1]);
+    assert.deepEqual(Buffer.from(s.slice(0, -1) + twin, "base64url"), Buffer.from(s, "base64url"));
+    assert.deepEqual(await lib.core.verifyAccessToken(`${h}.${c}.${s.slice(0, -1)}${twin}`, keyFor, now()), { ok: false, why: "bad signature" });
+  });
+
+  it("a token is refused when the session's person, role, custom role or super-admin flag is no longer what it says", async () => {
+    const v = await lib.core.verifyAccessToken(mint(claims()), keyFor, now());
+    assert.ok(v.ok);
+    if (!v.ok) return;
+    const st = { active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, uid: "12", role: "editor", crole: null, sa: false, workspaces: [] };
+    assert.equal(lib.core.tokenMatchesSession(v.claims, st), true);
+    for (const [k, val] of [["uid", "13"], ["role", "admin"], ["crole", "reviewer"], ["sa", true]] as const) {
+      assert.equal(lib.core.tokenMatchesSession(v.claims, { ...st, [k]: val }), false, k);
+    }
+  });
+
+  it("a status check on its way when a session is forgotten (logout, switch) does not put the old answer back", async () => {
+    let release: () => void = () => {};
+    let n = 0;
+    const cache = lib.core.createStatusCache(async () => {
+      n++;
+      if (n === 1) await new Promise<void>((r) => { release = r; });
+      return { active: true, reason: null, tenantKey: "dga", scope: "full", mfa: false, uid: "12", role: "editor", crole: null, sa: false, workspaces: [] };
+    });
+    const first = cache.get("F1");
+    await new Promise((r) => setTimeout(r, 5));
+    cache.forget("F1");
+    release();
+    await first;
+    await cache.get("F1");
+    assert.equal(n, 2, "asked again: the answer to the question from before the logout was not kept");
+  });
+
+  it("refreshes share one answer only while it is on its way; the old token shown after that goes to webx-control", async () => {
+    let n = 0;
+    extra = (c) => (c.url.endsWith("/internal/sessions/refresh") ? (n++, jsonRes({ data: { sessionId: "S5", accessToken: "a", accessExpiresAt: 1, refreshToken: "S5.new" } })) : null);
+    const b = lib.core.createBroker({ mode: "both", baseUrl: CONTROL, token: BROKER });
+    await b.refresh("S5.old");
+    await b.refresh("S5.old");
+    assert.equal(n, 2);
+  });
+
+  it("an issuer given as a discovery document's address is refused (an OIDC mix-up could claim another provider)", async () => {
+    const { issuerIsDiscoveryAddress } = await import("../lib/oidc");
+    assert.equal(issuerIsDiscoveryAddress("https://evil.example/x/.well-known/openid-configuration"), true);
+    assert.equal(issuerIsDiscoveryAddress("https://idp.example/realms/dga"), false);
+  });
+});
+
+describe("the step 6 review: what a session made by webx-control may reach", () => {
+  const cookie = (token: string) => `webx_cs=${token}`;
+  const sent = (part: string) => calls.filter((c) => c.url.includes(part));
+
+  it("only the workspace-scoped types and bookkeeping: an MFA enrolment or an SSO credential is refused before Strapi is asked", async () => {
+    live("S50");
+    await inRequest(cookie(mint(claims({ sid: "S50" }))), async () => {
+      for (const uid of ["api::mfa-enrollment.mfa-enrollment", "api::sso-credential.sso-credential", "plugin::users-permissions.user"]) {
+        await assert.rejects(lib.gov.governed.list(uid), (e: any) => e.status === 403, uid);
+        await assert.rejects(lib.gov.governed.update(uid, "m1", { enabled: false }), (e: any) => e.status === 403, uid);
+      }
+      assert.equal(sent("mfa-enrollment").length + sent("sso-credential").length + sent("users-permissions").length, 0);
+      await assert.doesNotReject(lib.gov.governed.list("api::article.article"));
+    });
+  });
+
+  it("a cookie whose session is no longer good is a 401 everywhere, never the old rules (and never unscoped)", async () => {
+    live("S51", { active: false, reason: "revoked: logout" });
+    await inRequest(cookie(mint(claims({ sid: "S51", sub: "zed@ops.local", sa: true, role: null }))), async () => {
+      await assert.rejects(lib.gov.requireUser(), (e: any) => e.status === 401);
+      await assert.rejects(lib.gov.resolveRequestTenantKey(), (e: any) => e.status === 401);
+      assert.equal(await lib.auth.engineAuth(), null);
+      // the workspace asked for directly, as a request does after it found the person while the session was still good (a session
+      // that ends between the two looks): never the roster's answer, which for a person on no roster is "unscoped"
+      await assert.rejects(lib.gov.resolveEffectiveTenant("zed@ops.local"), (e: any) => e.status === 401);
+    });
+  });
+
+  it("the proxy looks at the session once, refuses a cookie with no good session, and refuses segments that climb out", async () => {
+    const proxy = (cookieHeader: string, path: string[]) => inRequest(cookieHeader, async () => {
+      const req = new lib.NextRequest(`http://studio.test/api/strapi/${path.map(encodeURIComponent).join("/")}`, { method: "GET", headers: { cookie: cookieHeader } });
+      return (lib.proxy as any).GET(req, { params: Promise.resolve({ path }) }) as Promise<Response>;
+    });
+    live("S52", { active: false });
+    assert.equal((await proxy(cookie(mint(claims({ sid: "S52" }))), ["api", "analytics", "summary"])).status, 401);
+    live("S53");
+    calls = [];
+    for (const path of [["uploads", "../api/console/export"], ["uploads", ".."], ["uploads", "a/b"], ["uploads", "a\\b"]]) {
+      assert.equal((await proxy(cookie(mint(claims({ sid: "S53" }))), path)).status, 400, path.join("|"));
+    }
+    assert.equal(calls.filter((c) => c.url.startsWith(STRAPI)).length, 0, "nothing reached Strapi");
+    assert.equal((await proxy(cookie(mint(claims({ sid: "S53" }))), ["uploads", "image_1a2b.png"])).status, 200);
+  });
+
+  it("releases and menu items are written only by someone who may write content; the workspace's settings, field policies and custom roles only by its administrator", async () => {
+    live("S54", { role: "viewer" });
+    await inRequest(cookie(mint(claims({ sid: "S54", role: "viewer" }))), async () => {
+      await assert.rejects(lib.gov.governed.create("api::release.release", { name: "x" }), (e: any) => e.status === 403 && /cannot create content/.test(e.message));
+      await assert.rejects(lib.gov.governed.create("api::menu-item.menu-item", { label: "x" }), (e: any) => e.status === 403 && /cannot create content/.test(e.message));
+    });
+    live("S55");
+    await inRequest(cookie(mint(claims({ sid: "S55" }))), async () => {
+      for (const uid of ["api::tenant.tenant", "api::field-policy.field-policy", "api::custom-role.custom-role"]) {
+        await assert.rejects(lib.gov.assertControlContentWrite(uid, "change it"), (e: any) => e.status === 403 && /Only an administrator/.test(e.message), uid);
+      }
+      await assert.rejects(lib.gov.assertControlManager("add people"), (e: any) => e.status === 403);
+      await assert.rejects(lib.gov.governed.auth.listRoles("pea"), (e: any) => e.status === 403, "another workspace's roles");
+    });
+    live("S56", { role: "admin" });
+    await inRequest(cookie(mint(claims({ sid: "S56", role: "admin" }))), async () => {
+      await assert.doesNotReject(lib.gov.assertControlManager("add people"));
+    });
+    live("S57", { role: "admin", crole: "reviewer" });
+    await inRequest(cookie(mint(claims({ sid: "S57", role: "admin", crole: "reviewer" }))), async () => {
+      await assert.rejects(lib.gov.assertControlManager("add people"), (e: any) => e.status === 403, "an admin narrowed by a custom role does not manage (D22)");
+    });
+  });
+
+  it("a background job that writes content is started only by someone who may write content", async () => {
+    live("S58", { role: "viewer" });
+    await inRequest(cookie(mint(claims({ sid: "S58", role: "viewer" }))), async () => {
+      await assert.rejects(lib.gov.assertControlJobLevel("draft"), (e: any) => e.status === 403);
+      await assert.rejects(lib.gov.assertControlJobLevel("draft_submit"), (e: any) => e.status === 403);
+      await assert.doesNotReject(lib.gov.assertControlJobLevel("read"));
+    });
+    live("S59");
+    await inRequest(cookie(mint(claims({ sid: "S59" }))), async () => {
+      await assert.doesNotReject(lib.gov.assertControlJobLevel("draft_submit"));
+    });
   });
 });

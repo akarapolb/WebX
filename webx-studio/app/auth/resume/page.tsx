@@ -4,15 +4,10 @@
 // then back to the page that was asked for, or to the sign-in page when the session is over.
 import { Suspense, useEffect } from "react";
 import { useSearchParams } from "next/navigation";
+import { sameSitePath } from "@/lib/safePath";
 
 function safePath(next: string | null): string {
-  if (!next || !next.startsWith("/") || next.startsWith("//") || next.startsWith("/\\")) return "/dashboard";
-  try {
-    const u = new URL(next, window.location.origin);
-    return u.origin === window.location.origin ? u.pathname + u.search + u.hash : "/dashboard";
-  } catch {
-    return "/dashboard";
-  }
+  return sameSitePath(next, window.location.origin) ?? "/dashboard";
 }
 
 function Resume() {
@@ -26,9 +21,18 @@ function Resume() {
     try { tries = JSON.parse(sessionStorage.getItem("webx_resume") || "[]").filter((t: number) => Date.now() - t < 60_000); } catch {}
     if (tries.length >= 3) { try { sessionStorage.removeItem("webx_resume"); } catch {} toLogin(); return; }
     try { sessionStorage.setItem("webx_resume", JSON.stringify([...tries, Date.now()])); } catch {}
-    fetch("/api/auth/refresh", { method: "POST" })
-      .then((r) => (r.ok ? window.location.replace(next) : toLogin()))
-      .catch(toLogin);
+    // the sign-in service briefly down or busy (503, 429) is tried again a few times before sending anyone to sign in; a refusal
+    // (401: the session is over) goes there at once
+    const attempt = (left: number) => {
+      fetch("/api/auth/refresh", { method: "POST" })
+        .then((r) => {
+          if (r.ok) window.location.replace(next);
+          else if ((r.status === 503 || r.status === 429) && left > 0) setTimeout(() => attempt(left - 1), 2_000);
+          else toLogin();
+        })
+        .catch(() => (left > 0 ? setTimeout(() => attempt(left - 1), 2_000) : toLogin()));
+    };
+    attempt(3);
   }, [params]);
   return <div className="auth"><p className="sub">Signing you back in…</p></div>;
 }

@@ -51,11 +51,11 @@ import type { AgentJobRow, JobOwner, JobPolicy, OwnerRefusal } from "@/lib/agent
 import { strapiLogin, strapiRefresh, withServiceToken, sessionEngine, actingSession, withActingSession } from "../strapi";
 import { wordpressLogin } from "../wordpress";
 import { schedulerStrapiToken, schedulerWpToken } from "../serviceCredentials";
-import { controlSession, type ControlSession } from "../identity";
+import { controlSessionOrRefuse, type ControlSession } from "../identity";
 import { requestPublicSiteRebuild, forceRebuildNow, getPublicSiteBuildStatus } from "../publicSiteBuild";
 import { genTempPassword } from "./genPassword";
 import { encrypt, decrypt } from "../crypto";
-import { assertIssuerHostIsPublic } from "../oidc";
+import { assertIssuerHostIsPublic, issuerIsDiscoveryAddress } from "../oidc";
 import {
   STRAPI_URL, STRAPI_INTERNAL_SECRET,
   STRAPI_SCHEDULER_EMAIL, STRAPI_SCHEDULER_PASSWORD,
@@ -104,7 +104,7 @@ async function activeAdapter(): Promise<CmsAdapter> {
   // C4 step 6: a person signed in through webx-control works in the workspace their session names, on its engine. Only a
   // Strapi workspace can act for them yet (WordPress verifies who is acting from step 9), so any other is refused here too.
   if (!actingSession()) {
-    const cs = await controlSession();
+    const cs = await controlSessionOrRefuse();
     if (cs) {
       const engine = await workspaceEngine(cs.tenantKey);
       if (engine !== "strapi") throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
@@ -453,7 +453,7 @@ export async function resolveEffectiveTenant(email?: string): Promise<Tenant | n
   // C4 step 6: a person signed in through webx-control acts in the workspace their session names, and only there; a super
   // admin too (they move the session to act elsewhere). Never unscoped: under the service credential their engine calls carry,
   // "no workspace" would read every workspace.
-  const cs = await controlSession();
+  const cs = await controlSessionOrRefuse();
   if (cs) {
     if (!email || email.toLowerCase() !== cs.email) throw new CmsError("This session acts only as the person signed in.", 403);
     const tenant = await resolveTenantByKey(cs.tenantKey);
@@ -474,7 +474,10 @@ export async function workspaceEngine(key: string): Promise<"strapi" | "wordpres
 /** The workspace whose roster lists this e-mail (the engines' own sign-in's rule), whatever session the request has: for the
  * password sign-in's check that the person's workspace still allows it (app/api/auth/login). */
 export async function rosterTenantKeyOf(email: string): Promise<string | null> {
-  const { byEmail } = await refreshTenantCache();
+  const { byEmail, byKey } = await refreshTenantCache();
+  // an empty registry is one that could not be read (refreshTenantCache keeps what it had on a failure, and a new process has
+  // nothing): that is not "on no workspace's roster" (C4 step 6 review)
+  if (byKey.size === 0) throw new CmsError("The workspace list cannot be read.", 503);
   return byEmail.get(email.toLowerCase())?.key ?? null;
 }
 
@@ -797,6 +800,7 @@ export async function getTenantSsoConfig(tenantKey: string): Promise<{ enabled: 
 export async function saveTenantSsoConfig(tenantKey: string, input: {
   enabled: boolean; issuerUrl?: string; clientId?: string; clientSecret?: string; realm?: string;
 }): Promise<void> {
+  await assertControlManager("change the workspace's single sign-on");
   assertNotActing("change single sign-on");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -806,6 +810,7 @@ export async function saveTenantSsoConfig(tenantKey: string, input: {
   if (input.enabled) {
     if (!input.issuerUrl || !input.clientId) throw new CmsError("Issuer URL and Client ID are required to enable SSO", 400);
     try { new URL(input.issuerUrl); } catch { throw new CmsError("Issuer URL must be a valid URL", 400); }
+    if (issuerIsDiscoveryAddress(input.issuerUrl)) throw new CmsError("The issuer URL is the provider's own address, not its /.well-known/ document", 400);
     try { await assertIssuerHostIsPublic(input.issuerUrl); }
     catch { throw new CmsError("Issuer URL must not point at an internal/private address", 400); }
     // JIT provisioning only knows how to bridge into a real Strapi admin
@@ -879,6 +884,7 @@ export async function getSecuritySettings(): Promise<{ mfaRequired: boolean; mfa
  * role within this same workspace). Turning it on starts a fresh
  * MFA_GRACE_DAYS window; it isn't restarted by saving it again while already on. */
 export async function saveMfaRequirement(mfaRequired: boolean): Promise<void> {
+  await assertControlManager("change whether the workspace requires a second factor");
   assertNotActing("change security settings");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -1208,6 +1214,7 @@ export async function getContentTypeSchema(uid: string): Promise<ContentTypeSche
 }
 
 export async function saveCustomRole(tenantKey: string, input: CustomRoleInput): Promise<any> {
+  await assertControlManager("change custom roles");
   assertNotActing("change roles");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -1239,6 +1246,7 @@ export async function saveCustomRole(tenantKey: string, input: CustomRoleInput):
 }
 
 export async function deleteCustomRole(tenantKey: string, roleKey: string): Promise<void> {
+  await assertControlManager("delete custom roles");
   assertNotActing("change roles");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -1271,6 +1279,7 @@ export async function deleteCustomRole(tenantKey: string, roleKey: string): Prom
 
 /** null = unassign. */
 export async function assignCustomRole(tenantKey: string, email: string, roleKey: string | null): Promise<void> {
+  await assertControlManager("assign custom roles");
   assertNotActing("change roles");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -1822,7 +1831,7 @@ async function writeAudit(action: string, uid: string, entryId: any, user: Curre
 async function currentUser(): Promise<CurrentUser | null> {
   const acting = actingSession();
   if (acting) return acting.user;
-  const cs = await controlSession();
+  const cs = await controlSessionOrRefuse();
   if (cs) return controlUser(cs);
   return (await activeAdapter()).auth.me();
 }
@@ -1837,16 +1846,52 @@ async function currentUser(): Promise<CurrentUser | null> {
  * workspace, field policies and custom roles to it (actingIdentity). Until then such a write is allowed only to a person whom
  * both sides let write anything: an admin or editor in webx-control (or a super admin) whose Strapi account is an Editor or a
  * Super Admin. Everyone else reads. Bookkeeping and the rows webx-control holds never depended on Strapi's roles: not here. */
+/** What a session made by webx-control may reach through the generic content routes (C4 step 6 review, 2026-12-01). Its calls go to
+ * Strapi on the scheduler's credential, and Strapi narrows them to the person only for the workspace-scoped types (SCOPED, the same set
+ * as strapi-cms/src/index.ts): any other type (MFA enrolments, SSO credentials, embeddings, plugin types, ...) would be read and written
+ * as a Super Admin, across every workspace. So such a session reaches the scoped types and the bookkeeping Studio scopes itself, and
+ * nothing else. */
+async function assertControlReachable(uid: string): Promise<void> {
+  if (actingSession()) return;
+  if (!(await controlSessionOrRefuse())) return;
+  if (SCOPED.has(uid) || BOOKKEEPING_UIDS.has(uid)) return;
+  throw new CmsError("This content type is not available with this sign-in.", 403);
+}
+
 export async function assertControlContentWrite(uid: string | null, what: string): Promise<void> {
   if (actingSession()) return;
-  if (uid && (BOOKKEEPING_UIDS.has(uid) || heldByControl(uid))) return;
-  const cs = await controlSession();
+  const cs = await controlSessionOrRefuse();
   if (!cs) return;
+  // the workspace's own settings, its field policies and its custom roles are managing it (D22), not writing content
+  if (uid && MANAGED_UIDS.has(uid)) return assertControlManager(what);
+  // other bookkeeping never depended on Strapi's roles, except what decides what the public site shows: a release publishes its
+  // items (as the scheduler, when it is due) and menu items are the site's navigation (C4 step 6 review)
+  if (uid && !CONTENT_LIKE_BOOKKEEPING.has(uid) && (BOOKKEEPING_UIDS.has(uid) || heldByControl(uid))) return;
   const user = await currentUser();
   const controlMay = cs.scope === "full" && (cs.superAdmin || cs.role === "admin" || cs.role === "editor");
   const strapiMay = Boolean(user?.roles.some((r) => r === "Editor" || r === "Super Admin"));
   if (controlMay && strapiMay) return;
   throw new CmsError(`Your role cannot ${what} with this sign-in yet.`, 403);
+}
+
+const MANAGED_UIDS = new Set([TENANT_UID, FIELD_POLICY_UID, CUSTOM_ROLE_UID]);
+const CONTENT_LIKE_BOOKKEEPING = new Set([RELEASE_UID, MENU_ITEM_UID]);
+
+/** D22 for a session made by webx-control: only an admin of the workspace with no custom role (or a super admin) manages it: its
+ * people, roles and custom roles, SSO, security, field policies and the assistant's policy. A session from the engines' own sign-in
+ * keeps today's rule until step 7 moves those screens to webx-control (C4 step 6 review). */
+export async function assertControlManager(what: string): Promise<void> {
+  if (actingSession()) return;
+  const cs = await controlSessionOrRefuse();
+  if (!cs) return;
+  if (cs.scope === "full" && (cs.superAdmin || (cs.role === "admin" && !cs.customRole))) return;
+  throw new CmsError(`Only an administrator of this workspace can ${what}.`, 403);
+}
+
+/** A background job that writes content (the draft levels) runs as its owner on the scheduler's credential, so with a session made
+ * by webx-control only someone who may write content starts one (C4 step 6 review). */
+export async function assertControlJobLevel(level: AgentLevel): Promise<void> {
+  if (AGENT_LEVEL_RANK[level] >= AGENT_LEVEL_RANK.draft) await assertControlContentWrite(null, "start a background job that writes content");
 }
 
 const engineAccounts = new Map<string, { at: number; account: AdminUser | null }>();
@@ -1998,6 +2043,7 @@ export async function getAgentPolicy(tenantKey: string): Promise<AgentTenantSett
 }
 
 export async function saveAgentPolicy(tenantKey: string, input: AgentTenantSettings): Promise<void> {
+  await assertControlManager("change the assistant's policy");
   assertNotActing("change the agent's settings");
   const caller = await requireUser();
   const eff = await resolveEffectiveTenant(caller.email);
@@ -2397,6 +2443,7 @@ type NewJob = {
 };
 
 async function insertAgentJob(user: CurrentUser, eff: Tenant, policy: AgentPolicy, limits: JobPlanLimits, j: NewJob): Promise<any> {
+  await assertControlJobLevel(j.requiredLevel);
   const unfinished = (await countJobs(eff.key, "queued")) + (await countJobs(eff.key, "running")) + (await countJobs(eff.key, "paused"));
   if (unfinished >= limits.agentQueuedJobs) {
     throw new CmsError(`This workspace already has ${unfinished} unfinished background jobs, the most its plan allows. Wait for some to finish or cancel them.`, 429);
@@ -2629,6 +2676,7 @@ async function checkSchedule(eff: Tenant, policy: AgentPolicy, input: AgentSched
     throw e;
   }
   const job = await expandJob(eff, policy, input.template, input.params, lang);
+  await assertControlJobLevel(job.requiredLevel);
   const params: Record<string, any> = { ...parseTemplateParams(input.template, input.params) };
   if (input.template !== "custom" && input.params?.sinceLastRun) params.sinceLastRun = true;
   return { recurrence, job, params };
@@ -2990,6 +3038,9 @@ export const governed = {
       // Access's role picker wants Strapi's own roles via this session's
       // engine, not any particular workspace's.
       if (!tenantKey) return (await activeAdapter()).auth.listRoles();
+      // the caller's own workspace, or any for an unscoped caller (C4 step 6 review: this read had no check at all)
+      const caller = await requireUser();
+      assertCanActOnTenant(await resolveEffectiveTenant(caller.email), tenantKey);
       const target = await resolveTenantByKey(tenantKey);
       if (!target) throw new CmsError("Unknown workspace", 404);
       return withEngineAdapter(target.engine || "strapi", (a) => a.auth.listRoles());
@@ -3009,6 +3060,7 @@ export const governed = {
       return all.filter((u) => roster.has((u.email || "").toLowerCase()));
     },
     async create(tenantKey: string, input: NewUserInput) {
+      await assertControlManager("add people");
       assertNotActing("manage users");
       const caller = await requireUser();
       const eff = await resolveEffectiveTenant(caller.email);
@@ -3060,6 +3112,7 @@ export const governed = {
       return result;
     },
     async remove(tenantKey: string, input: { id: any; email: string }): Promise<RemoveUserResult> {
+      await assertControlManager("remove people");
       assertNotActing("manage users");
       const caller = await requireUser();
       const eff = await resolveEffectiveTenant(caller.email);
@@ -3133,6 +3186,7 @@ export const governed = {
   },
 
   async list<T = any>(uid: string, query?: EntryQuery): Promise<EntryList<T>> {
+    await assertControlReachable(uid);
     const acting = assertActingUid(uid);
     if (GENERIC_ROUTE_READ_BLOCKED_UIDS.has(uid)) {
       throw new CmsError("This content type must be managed through its own screen, not read directly.", 403);
@@ -3275,6 +3329,7 @@ export const governed = {
     });
   },
   async get<T = any>(uid: string, id: string, opts?: { locale?: string }): Promise<T | null> {
+    await assertControlReachable(uid);
     const acting = assertActingUid(uid);
     if (GENERIC_ROUTE_READ_BLOCKED_UIDS.has(uid)) {
       throw new CmsError("This content type must be managed through its own screen, not read directly.", 403);
@@ -3372,6 +3427,7 @@ export const governed = {
     return new Response(r.body, { status: 200, headers });
   },
   async create<T = any>(uid: string, data: Record<string, any>): Promise<T> {
+    await assertControlReachable(uid);
     assertActingUid(uid);
     await assertControlContentWrite(uid, "create content");
     const user = await requireUser();
@@ -3394,6 +3450,7 @@ export const governed = {
     return result;
   },
   async update<T = any>(uid: string, id: string, data: Record<string, any>, opts?: { locale?: string }): Promise<T> {
+    await assertControlReachable(uid);
     assertActingUid(uid);
     const user = await requireUser();
     const eff = await resolveEffectiveTenant(user.email);
@@ -3428,6 +3485,7 @@ export const governed = {
     return result;
   },
   async remove(uid: string, id: string, opts?: { locale?: string }): Promise<void> {
+    await assertControlReachable(uid);
     assertNotActing("delete content");
     const user = await requireUser();
     const eff = await resolveEffectiveTenant(user.email);
@@ -3451,12 +3509,14 @@ export const governed = {
     await writeAudit("delete", uid, id, user, eff?.key ?? null);
   },
   async publish(uid: string, id: string, opts?: { locale?: string }): Promise<void> {
+    await assertControlReachable(uid);
     await assertControlContentWrite(uid, "publish");
     assertNotActing("publish content");
     const user = await requireUser();
     await doPublish(uid, id, user, opts);
   },
   async unpublish(uid: string, id: string, opts?: { locale?: string }): Promise<void> {
+    await assertControlReachable(uid);
     await assertControlContentWrite(uid, "unpublish");
     assertNotActing("unpublish content");
     const user = await requireUser();

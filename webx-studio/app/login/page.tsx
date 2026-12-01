@@ -2,6 +2,7 @@
 import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Icon from "@/components/Icon";
+import { sameSitePath } from "@/lib/safePath";
 
 const ENGINES = [
   { id: "strapi" as const, label: "Strapi", sub: "Sign in with your Strapi administrator account.", idLabel: "Email", idPlaceholder: "admin@webx.io", idType: "email" as const, pwLabel: "Password", pwPlaceholder: "••••••••" },
@@ -57,7 +58,6 @@ function Login() {
   useEffect(() => {
     fetch("/api/auth/sso/status").then((r) => (r.ok ? r.json() : null)).then((j) => setOrgOn(Boolean(j?.organisation))).catch(() => setOrgOn(false));
   }, []);
-  const dest = nextParam.startsWith("/") && !nextParam.startsWith("//") && !nextParam.startsWith("/\\") ? nextParam : "/dashboard";
   function orgSignIn(e: { preventDefault(): void }) {
     e.preventDefault();
     const key = orgKey.trim().toLowerCase();
@@ -100,7 +100,7 @@ function Login() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: mfaCode }),
       });
-      if (r.ok) { router.replace(controlMfa ? dest : "/dashboard"); router.refresh(); }
+      if (r.ok) { router.replace(controlMfa ? (sameSitePath(nextParam, window.location.origin) ?? "/dashboard") : "/dashboard"); router.refresh(); }
       else {
         const j = await r.json().catch(() => ({}));
         setErr(j.error || "Verification failed"); setBusy(false);

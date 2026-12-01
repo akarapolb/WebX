@@ -10,10 +10,12 @@ import {
   SESSION_COOKIE, REFRESH_COOKIE, ENGINE_COOKIE, MFA_PENDING_COOKIE,
 } from "./config";
 import {
-  createBroker, createKeySet, createStatusCache, identityConfig, tokenMatchesSession, verifyAccessToken,
+  BrokerError, createBroker, createKeySet, createStatusCache, identityConfig, tokenMatchesSession, verifyAccessToken,
   type AccessClaims, type Broker, type IdentityConfig, type KeyLookup, type SessionTokens, type StatusCache,
 } from "./identity-core";
 import { clientAddress, trustedProxies } from "./clientAddress";
+import { sameSitePath } from "./safePath";
+import { CmsError } from "./cms/types";
 
 export { BrokerError } from "./identity-core";
 
@@ -82,20 +84,68 @@ export async function controlSession(): Promise<ControlSession | null> {
   return token ? sessionFromToken(token) : null;
 }
 
+/** The session made by webx-control in this request, or null when the request is not one (no such cookie, or the switch is off).
+ * A request that carries the cookie of a session that is not good (ended, moved, expired, or webx-control could not be asked) is
+ * refused with a 401 here, never treated as an engine session or as no session: found in the C4 step 6 review, where a second look
+ * at the session in the middle of a request came back empty and the code fell back to the old rules, unscoped. */
+export async function controlSessionOrRefuse(): Promise<ControlSession | null> {
+  const cs = await controlSession();
+  if (cs) return cs;
+  if (await hasControlCookie()) throw new CmsError("Your session has ended: sign in again.", 401);
+  return null;
+}
+
 /** Whether this request carries a webx-control access cookie at all (good or not). */
 export async function hasControlCookie(): Promise<boolean> {
   if (!identityConfig()) return false;
   try { return Boolean((await cookies()).get(CONTROL_ACCESS_COOKIE)?.value); } catch { return false; }
 }
 
-/** The session id an access cookie names, proven by its signature even when it has expired: for logging out. */
-export async function sessionIdForLogout(): Promise<string | null> {
-  const w = identity();
-  if (!w) return null;
-  const token = (await cookies()).get(CONTROL_ACCESS_COOKIE)?.value;
+/** The session id an access cookie names, proven by its signature even when it has expired, or null. */
+async function provenSessionId(w: Wiring, jar: Jar): Promise<string | null> {
+  const token = jar.get(CONTROL_ACCESS_COOKIE)?.value;
   if (!token) return null;
   const v = await verifyAccessToken(token, w.keyFor, nowSecs(), { ignoreTimes: true });
   return v.ok ? v.claims.sid : null;
+}
+
+/** Whether a refresh token belongs to this browser's own session: the access cookie (host-only, `__Host-` in production, so no other
+ * site of the same parent domain can set it) proves its session id by its signature, and the refresh token names the same session.
+ * Found in the C4 step 6 review: a `__Secure-` refresh cookie can be planted from a sibling subdomain (with Domain=parent), and a
+ * refresh with it put another person's session into this browser. */
+export async function refreshMatchesAccess(refreshToken: string): Promise<boolean> {
+  const w = identity();
+  if (!w) return false;
+  const sid = await provenSessionId(w, await cookies());
+  return Boolean(sid) && refreshToken.split(".")[0] === sid;
+}
+
+/** Ends the webx-control session this browser holds, if any, in webx-control itself (so copied cookies stop too), and forgets it
+ * here. The session is the one the access cookie's signature proves, expired or not; failing that, the one the refresh token proves
+ * to webx-control by being refreshed (it ends at once, so the rotation does not matter). "none" when there is none to end; "failed"
+ * when one may still be alive (webx-control could not be told, or nothing proves which session it is). */
+export async function endCurrentControlSession(): Promise<"ended" | "none" | "failed"> {
+  const w = identity();
+  if (!w) return "none";
+  const jar = await cookies();
+  const access = jar.get(CONTROL_ACCESS_COOKIE)?.value;
+  const refresh = jar.get(CONTROL_REFRESH_COOKIE)?.value;
+  if (!access && !refresh) return "none";
+  let sid = await provenSessionId(w, jar);
+  if (!sid && refresh) {
+    try {
+      sid = (await w.broker.refresh(refresh)).sessionId;
+    } catch (e) {
+      // a refresh token webx-control does not take belongs to no live session; one it could not be asked about may
+      if (e instanceof BrokerError && e.status >= 500) return "failed";
+      return access ? "failed" : "none";
+    }
+  }
+  if (!sid) return "failed";
+  w.status.forget(sid);
+  try { await w.broker.end(sid); } catch { return "failed"; }
+  w.status.forget(sid);
+  return "ended";
 }
 
 // ---------------------------------------------------------------- cookies
@@ -115,16 +165,19 @@ export function setSessionCookies(jar: Jar, s: SessionTokens): void {
   }
 }
 
-/** The opaque id of a sign-in waiting for the person's second factor (nothing else: no token waits in a cookie). */
+/** The opaque id of a sign-in waiting for the person's second factor (nothing else: no token waits in a cookie). `Path=/` so that
+ * in production it can carry the `__Host-` prefix: no other site of the same parent domain can set it (C4 step 6 review). */
 export function setPendingCookie(jar: Jar, pendingId: string, expiresAt: number): void {
   const maxAge = Math.max(1, Math.min(600, expiresAt - nowSecs()));
-  jar.set(CONTROL_PENDING_COOKIE, pendingId, { httpOnly: true, secure, sameSite: "strict", path: CONTROL_AUTH_PATH, maxAge });
+  jar.set(CONTROL_PENDING_COOKIE, pendingId, { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge });
 }
 
+/** Clears this browser's webx-control cookies, whatever the switch says (a browser that kept them through a rollback must not be
+ * signed in again when the switch comes back on). */
 export function clearControlCookies(jar: Jar): void {
   jar.set(CONTROL_ACCESS_COOKIE, "", { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge: 0 });
   jar.set(CONTROL_REFRESH_COOKIE, "", { httpOnly: true, secure, sameSite: "strict", path: CONTROL_AUTH_PATH, maxAge: 0 });
-  jar.set(CONTROL_PENDING_COOKIE, "", { httpOnly: true, secure, sameSite: "strict", path: CONTROL_AUTH_PATH, maxAge: 0 });
+  jar.set(CONTROL_PENDING_COOKIE, "", { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge: 0 });
 }
 
 /** The engines' own session cookies: cleared when a person signs in through webx-control, so one session is in force. */
@@ -151,13 +204,10 @@ export async function callerDetails(): Promise<{ ip: string | null; userAgent: s
   return { ip: ip && ip !== "unknown" ? ip.slice(0, 64) : null, userAgent: (h.get("user-agent") || "").slice(0, 200) || null };
 }
 
-/** A same-origin path to go to after signing in, or the dashboard: never another site ("//evil.example", "/\\evil.example"). */
+/** A same-origin path to go to after signing in, or the dashboard: never another site. Checked on the path as resolved, which is
+ * what the redirect is built from: "/.//evil.example" resolves to the path "//evil.example", which a redirect would read as
+ * another host (found in the C4 step 6 review). */
 export function safeNext(next: string | null | undefined, base: string): string {
-  if (!next || !next.startsWith("/") || next.startsWith("//") || next.startsWith("/\\")) return "/dashboard";
-  try {
-    const u = new URL(next, base);
-    return u.origin === new URL(base).origin ? u.pathname + u.search + u.hash : "/dashboard";
-  } catch {
-    return "/dashboard";
-  }
+  return sameSitePath(next, base) ?? "/dashboard";
 }
+

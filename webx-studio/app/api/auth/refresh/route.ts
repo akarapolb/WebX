@@ -7,7 +7,7 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { strapiRefresh, sessionEngine } from "@/lib/strapi";
 import { SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL } from "@/lib/config";
-import { BrokerError, clearControlCookies, identity, refreshCookie, setSessionCookies } from "@/lib/identity";
+import { BrokerError, clearControlCookies, clearLegacyCookies, identity, refreshCookie, refreshMatchesAccess, setSessionCookies } from "@/lib/identity";
 
 export async function POST() {
   const jar = await cookies();
@@ -15,14 +15,18 @@ export async function POST() {
   const w = identity();
   const controlRefresh = w ? await refreshCookie() : null;
   if (w && controlRefresh) {
+    // only this browser's own session is refreshed: one whose access cookie (host-only) names the session the refresh token is for.
+    // A refresh cookie set from another site of the same parent domain names someone else's session, and is refused (C4 step 6 review).
+    if (!(await refreshMatchesAccess(controlRefresh))) return NextResponse.json({ ok: false }, { status: 401 });
     try {
       const s = await w.broker.refresh(controlRefresh);
       setSessionCookies(jar, s);
+      clearLegacyCookies(jar);
       w.status.forget(s.sessionId);
       return NextResponse.json({ ok: true, expiresAt: s.accessExpiresAt });
     } catch (e) {
-      // webx-control unreachable: keep the cookies, the next try may work; anything else (ended, replayed, unknown) is final
-      if (e instanceof BrokerError && e.status === 503) return NextResponse.json({ ok: false }, { status: 503 });
+      // webx-control unreachable or failing: keep the cookies, the next try may work; a refusal (ended, replayed, unknown) is final
+      if (!(e instanceof BrokerError) || e.status >= 500) return NextResponse.json({ ok: false }, { status: 503 });
       clearControlCookies(jar);
       return NextResponse.json({ ok: false }, { status: 401 });
     }

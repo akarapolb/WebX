@@ -248,9 +248,12 @@ impl Policy {
     }
 }
 
-/// An issuer is an https URL without query or fragment (http only for a provider on this machine, for development).
+/// An issuer is an https URL without query or fragment (http only for a provider on this machine, for development), and never a
+/// discovery document's own address: an issuer containing `/.well-known/` is fetched as given by Studio's OIDC client, which then
+/// does not compare the `issuer` the document declares with it, so such a document could claim another workspace's provider
+/// (C4 step 6 review: an OIDC mix-up).
 pub fn valid_issuer(s: &str) -> bool {
-    if s.len() > 2048 || s.chars().any(|c| c.is_control() || c.is_whitespace()) || s.contains(['?', '#', '@']) {
+    if s.len() > 2048 || s.chars().any(|c| c.is_control() || c.is_whitespace()) || s.contains(['?', '#', '@']) || s.contains("/.well-known/") {
         return false;
     }
     let Some((scheme, rest)) = s.split_once("://") else { return false };
@@ -1047,10 +1050,21 @@ pub fn status(conn: &Connection, sid: &str, now: i64) -> Result<Option<Value>, S
         }
         Err(_) => vec![],
     };
+    // and who the session is, as things are now: Studio compares these with the token, as verify_access does (C4 step 6 review)
+    let (uid, role, crole, sa) = match &live {
+        Ok(u) => (
+            Some(u.id.to_string()),
+            s.tenant.as_deref().and_then(|t| u.role_in(t)),
+            s.tenant.as_deref().and_then(|t| u.custom_role_in(t)),
+            u.super_admin,
+        ),
+        Err(_) => (None, None, None, false),
+    };
     Ok(Some(json!({
         "sessionId": s.id, "active": live.is_ok(), "reason": live.as_ref().err(), "tenantKey": s.tenant,
         "createdAt": s.created_at, "lastUsedAt": s.last_used_at, "idleExpiresAt": s.idle_expires_at, "absoluteExpiresAt": s.absolute_expires_at,
         "revokedAt": s.revoked_at, "mfa": s.mfa_at.is_some(), "scope": s.scope, "workspaces": workspaces,
+        "uid": uid, "role": role, "crole": crole, "sa": sa,
     })))
 }
 
@@ -1622,7 +1636,7 @@ mod tests {
         for ok in ["https://idp.example", "https://idp.example/realms/dga", "https://idp.example:8443/x", "http://localhost:8080/realms/x", "http://127.0.0.1:9000", "http://[::1]:9000/", "http://dev.localhost"] {
             assert!(valid_issuer(ok), "{ok}");
         }
-        for bad in ["", "idp.example", "http://idp.example", "http://localhost.evil.example", "ftp://x", "https://", "https:///x", "https://u@idp.example", "https://idp.example/x?y=1", "https://idp.example/#f", "https://idp .example", "javascript:alert(1)"] {
+        for bad in ["", "idp.example", "http://idp.example", "http://localhost.evil.example", "ftp://x", "https://", "https:///x", "https://u@idp.example", "https://idp.example/x?y=1", "https://idp.example/#f", "https://idp .example", "javascript:alert(1)", "https://idp.example/x/.well-known/openid-configuration", "https://idp.example/.well-known/"] {
             assert!(!valid_issuer(bad), "{bad}");
         }
     }

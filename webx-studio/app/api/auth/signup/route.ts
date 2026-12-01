@@ -3,7 +3,7 @@ import { cookies } from "next/headers";
 import { selfServeSignup } from "@/lib/cms/governance";
 import { CmsError } from "@/lib/cms/types";
 import { SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL, ENGINE_COOKIE } from "@/lib/config";
-import { clearControlCookies } from "@/lib/identity";
+import { clearControlCookies, endCurrentControlSession } from "@/lib/identity";
 
 // Public, unauthenticated — this is the whole point (see governance.ts's
 // selfServeSignup for what it actually does: creates a Strapi-engine,
@@ -16,6 +16,7 @@ export async function POST(req: Request) {
     const { token, refresh } = await selfServeSignup(body);
     const jar = await cookies();
     const base = { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax" as const, path: "/" };
+    await endCurrentControlSession();
     clearControlCookies(jar);
     jar.set(SESSION_COOKIE, token, { ...base, maxAge: SESSION_TTL });
     jar.set(ENGINE_COOKIE, "strapi", { ...base, maxAge: SESSION_TTL });

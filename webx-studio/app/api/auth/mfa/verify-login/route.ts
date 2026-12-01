@@ -6,7 +6,7 @@ import {
   SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL, ENGINE_COOKIE,
   MFA_PENDING_COOKIE,
 } from "@/lib/config";
-import { BrokerError, clearLegacyCookies, identity, pendingCookie, setSessionCookies, clearControlCookies } from "@/lib/identity";
+import { BrokerError, clearLegacyCookies, endCurrentControlSession, identity, pendingCookie, setSessionCookies, clearControlCookies } from "@/lib/identity";
 
 // Step 2 of an MFA-enrolled login — /api/auth/login already verified the
 // password and stashed the real token in MFA_PENDING_COOKIE rather than the
@@ -25,6 +25,7 @@ export async function POST(req: Request) {
   if (w && pendingId) {
     try {
       const session = await w.broker.completeMfa(pendingId, String(code || "").trim());
+      await endCurrentControlSession();
       clearControlCookies(jar);
       clearLegacyCookies(jar);
       setSessionCookies(jar, session);
@@ -59,6 +60,7 @@ export async function POST(req: Request) {
   }
 
   const base = { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax" as const, path: "/" };
+  await endCurrentControlSession();
   clearControlCookies(jar);
   jar.set(SESSION_COOKIE, staged.token, { ...base, maxAge: SESSION_TTL });
   jar.set(ENGINE_COOKIE, "strapi", { ...base, maxAge: SESSION_TTL });

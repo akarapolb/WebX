@@ -124,13 +124,23 @@ test.describe.serial("Signing in through webx-control", () => {
   });
 
   test("an access token that has run out is refreshed on the way to the page", async () => {
+    // A real expiry: CI starts webx-control with --token-ttl 60. The refresh is only for the access cookie's own session (the step 6
+    // review: a refresh cookie planted from a sibling site must not work), so a made-up cookie would not do. With no page open,
+    // nothing refreshes the token in the background; once it is within the middleware's 30 seconds of its end, a page is opened.
+    for (const p of context.pages()) await p.close();
     const before = (await cookie("webx_cs"))!.value;
-    // what the browser holds once the 15 minutes are over: not a token the middleware can read as good
-    await context.addCookies([{ name: "webx_cs", value: "expired.token.here", url: WEBX_STUDIO, httpOnly: true, sameSite: "Lax" }]);
+    const wait = claimsOf(before).exp * 1000 - 30_000 - Date.now() + 2_000;
+    test.skip(wait > 120_000, "needs webx-control started with a short --token-ttl (CI uses 60)");
+    test.setTimeout(wait + 90_000);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    page = await context.newPage();
+    const visited: string[] = [];
+    page.on("framenavigated", (f) => { if (f === page.mainFrame()) visited.push(new URL(f.url()).pathname); });
     await page.goto(WEBX_STUDIO + "/content");
-    await expect(page).toHaveURL(/\/content/, { timeout: 20_000 });
+    await expect(page).toHaveURL(/\/content/, { timeout: 30_000 });
+    expect(visited, "the page went through /auth/resume").toContain("/auth/resume");
     const after = (await cookie("webx_cs"))!.value;
-    expect(after).not.toBe("expired.token.here");
+    expect(claimsOf(after).exp).toBeGreaterThan(claimsOf(before).exp);
     expect(claimsOf(after).sid).toBe(claimsOf(before).sid);
   });
 

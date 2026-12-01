@@ -26,7 +26,9 @@ export const MFA_PENDING_TTL = Number(process.env.WEBX_MFA_PENDING_TTL || 300); 
 // return leg. Same shape as MFA_PENDING_COOKIE above; longer TTL since the
 // user authenticates at an external IdP (possibly with its own MFA) in
 // between, not just types a 6-digit code.
-export const SSO_PENDING_COOKIE = process.env.WEBX_SSO_PENDING_COOKIE || "webx_sso_pending";
+// `__Host-` in production (C4 step 6 review): it holds a sign-in's PKCE verifier, state and nonce, and without the prefix another
+// site of the same parent domain could set it (Domain=parent) and finish its own sign-in in someone else's browser.
+export const SSO_PENDING_COOKIE = process.env.WEBX_SSO_PENDING_COOKIE || (process.env.NODE_ENV === "production" ? "__Host-webx_sso_pending" : "webx_sso_pending");
 export const SSO_PENDING_TTL = Number(process.env.WEBX_SSO_PENDING_TTL || 600); // 10 minutes
 // AES-256-GCM key (32 raw bytes, base64-encoded) for lib/crypto.ts —
 // encrypts per-tenant Keycloak client secrets and JIT-provisioned shadow
@@ -95,6 +97,6 @@ export const STRIPE_PUBLISHABLE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE
 const PRODUCTION_COOKIES = process.env.NODE_ENV === "production";
 export const CONTROL_ACCESS_COOKIE = PRODUCTION_COOKIES ? "__Host-webx_cs" : "webx_cs";
 export const CONTROL_REFRESH_COOKIE = PRODUCTION_COOKIES ? "__Secure-webx_cr" : "webx_cr";
-export const CONTROL_PENDING_COOKIE = PRODUCTION_COOKIES ? "__Secure-webx_cp" : "webx_cp";
-/** Where the refresh and pending cookies are sent: the sign-in routes only. */
+export const CONTROL_PENDING_COOKIE = PRODUCTION_COOKIES ? "__Host-webx_cp" : "webx_cp";
+/** Where the refresh cookie is sent: the sign-in routes only. */
 export const CONTROL_AUTH_PATH = "/api/auth";

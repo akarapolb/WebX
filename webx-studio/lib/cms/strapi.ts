@@ -51,18 +51,40 @@ function toMediaAsset(f: any): MediaAsset {
  * Strapi's own `filters[field][$gte]=value` shape correctly — this function
  * itself needed no change for that op, only FilterOp's own type widening
  * (lib/cms/types.ts), which is the thing worth directly verifying. */
+// What a query may name. The field, the operator, the sort and the status come from the request (lib/cms/route-helpers.ts
+// parseQuery takes ?filter= as JSON), and were pasted into the query string as they came: an operator such as
+// "eq]=x&filters[tenant][key][$eq]=other&filters[x][$eq" added a second workspace condition, the duplicate-filter shape that
+// returned two workspaces' rows (governance.ts, withTenantFilter), and bookkeeping reads run on the scheduler's credential.
+// Found in the C4 step 6 review (2026-12-01). Anything outside these shapes is a 400, before Strapi is asked.
+const FILTER_OPS = new Set(["eq", "ne", "contains", "gte", "lte"]);
+const NAME = /^[A-Za-z0-9_]{1,64}$/;
+const SORT = /^[A-Za-z0-9_.]{1,64}(:(asc|desc|ASC|DESC))?(,[A-Za-z0-9_.]{1,64}(:(asc|desc|ASC|DESC))?){0,4}$/;
+const STATUSES = new Set(["draft", "published"]);
+
 export function buildQuery(q?: EntryQuery): string {
   if (!q) return "";
   const parts: string[] = [];
-  if (q.page != null) parts.push("page=" + q.page);
-  if (q.pageSize != null) parts.push("pageSize=" + q.pageSize);
-  if (q.sort) parts.push("sort=" + q.sort);
-  if (q.status) parts.push("status=" + q.status);
+  const int = (n: unknown, what: string) => {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 100_000) throw new CmsError(`${what} must be a whole number`, 400);
+    return n;
+  };
+  if (q.page != null) parts.push("page=" + int(q.page, "page"));
+  if (q.pageSize != null) parts.push("pageSize=" + int(q.pageSize, "pageSize"));
+  if (q.sort) {
+    if (!SORT.test(q.sort)) throw new CmsError("sort is field:asc or field:desc", 400);
+    parts.push("sort=" + encodeURIComponent(q.sort));
+  }
+  if (q.status) {
+    if (!STATUSES.has(q.status)) throw new CmsError("status is draft or published", 400);
+    parts.push("status=" + q.status);
+  }
   if (q.q && q.q.trim()) parts.push("_q=" + encodeURIComponent(q.q.trim()));
   if (q.locale) parts.push("locale=" + encodeURIComponent(q.locale));
   for (const f of q.filter || []) {
-    const path = f.field.split(".").map((seg) => "[" + seg + "]").join("");
-    parts.push("filters" + path + "[$" + f.op + "]=" + encodeURIComponent(String(f.value)));
+    const segs = typeof f?.field === "string" ? f.field.split(".") : [];
+    if (!segs.length || segs.length > 4 || !segs.every((s) => NAME.test(s))) throw new CmsError("A filter names a field by letters, digits and dots", 400);
+    if (!FILTER_OPS.has(f.op)) throw new CmsError("A filter's operator is eq, ne, contains, gte or lte", 400);
+    parts.push("filters" + segs.map((seg) => "[" + seg + "]").join("") + "[$" + f.op + "]=" + encodeURIComponent(String(f.value)));
   }
   return parts.length ? "?" + parts.join("&") : "";
 }

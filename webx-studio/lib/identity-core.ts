@@ -87,7 +87,8 @@ export async function verifyAccessToken(token: string, keyFor: KeyLookup, nowSec
   const key = await keyFor(header.kid);
   if (!key) return no("unknown signing key");
   const sig = part(s);
-  if (!sig || sig.length !== 64) return no("bad signature");
+  // exactly as webx-control writes it: a last character with other unused bits decodes to the same bytes, and is refused, as there
+  if (!sig || sig.length !== 64 || sig.toString("base64url") !== s) return no("bad signature");
   let good = false;
   try { good = crypto.verify(null, Buffer.from(`${h}.${c}`), key, sig); } catch { good = false; }
   if (!good) return no("bad signature");
@@ -173,6 +174,11 @@ export type SessionStatus = {
   tenantKey: string | null;
   scope: string;
   mfa: boolean;
+  /** the session's person (webx-control's user id) and, in its workspace, their role, custom role and super-admin flag as they are now */
+  uid: string | null;
+  role: string | null;
+  crole: string | null;
+  sa: boolean;
   /** the workspaces the person may move the session to (Studio's switcher) */
   workspaces: { key: string; role: string | null }[];
 };
@@ -185,53 +191,80 @@ export type StatusCache = {
   forget(sid: string): void;
 };
 
-export function createStatusCache(fetchStatus: (sid: string) => Promise<SessionStatus | null>, clock: () => number = Date.now): StatusCache {
+export function createStatusCache(fetchStatus: (sid: string) => Promise<SessionStatus | null>, clock: () => number = monotonicMs): StatusCache {
   const TTL = 30_000;
   const cache = new Map<string, { at: number; status: SessionStatus | null }>();
-  const inflight = new Map<string, Promise<SessionStatus | null | "unavailable">>();
+  const inflight = new Map<string, { generation: number; promise: Promise<SessionStatus | null | "unavailable"> }>();
+  // Bumped by forget(): an answer to a question asked before it is not kept, so a session ended or moved here is never re-cached as
+  // it was by a status check that was already on its way (C4 step 6 review).
+  const generation = new Map<string, number>();
+  const gen = (sid: string) => generation.get(sid) ?? 0;
   return {
     async get(sid) {
       const hit = cache.get(sid);
       if (hit && clock() - hit.at < TTL) return hit.status;
-      let p = inflight.get(sid);
-      if (!p) {
-        p = (async () => {
-          try {
-            const status = await fetchStatus(sid);
+      const running = inflight.get(sid);
+      if (running && running.generation === gen(sid)) return running.promise;
+      const asked = gen(sid);
+      // the answer is as old as the question: kept from when it was asked, not from when it came back
+      const askedAt = clock();
+      const promise = (async () => {
+        try {
+          const status = await fetchStatus(sid);
+          if (gen(sid) === asked) {
             if (cache.size > 10_000) for (const [k, v] of cache) if (clock() - v.at >= TTL) cache.delete(k);
-            cache.set(sid, { at: clock(), status });
-            return status;
-          } catch {
-            return "unavailable" as const;
-          } finally {
-            inflight.delete(sid);
+            cache.set(sid, { at: askedAt, status });
           }
-        })();
-        inflight.set(sid, p);
-      }
-      return p;
+          return status;
+        } catch {
+          return "unavailable" as const;
+        } finally {
+          if (inflight.get(sid)?.generation === asked) inflight.delete(sid);
+        }
+      })();
+      inflight.set(sid, { generation: asked, promise });
+      return promise;
     },
-    forget(sid) { cache.delete(sid); },
+    forget(sid) {
+      cache.delete(sid);
+      inflight.delete(sid);
+      if (generation.size > 10_000) generation.clear();
+      generation.set(sid, gen(sid) + 1);
+    },
   };
 }
 
+/** Milliseconds from a clock that only goes forward (a wall-clock step back would stretch every cached answer). */
+function monotonicMs(): number {
+  return performance.now();
+}
+
 export function parseStatus(d: any): SessionStatus {
+  const textOrNull = (v: unknown) => (typeof v === "string" ? v : null);
   return {
     active: d?.active === true,
     reason: typeof d?.reason === "string" ? d.reason : null,
     tenantKey: typeof d?.tenantKey === "string" ? d.tenantKey : null,
     scope: typeof d?.scope === "string" ? d.scope : "",
     mfa: d?.mfa === true,
+    uid: textOrNull(d?.uid),
+    role: textOrNull(d?.role),
+    crole: textOrNull(d?.crole),
+    sa: d?.sa === true,
     workspaces: Array.isArray(d?.workspaces)
       ? d.workspaces.filter((w: any) => isText(w?.key)).map((w: any) => ({ key: w.key, role: typeof w.role === "string" ? w.role : null }))
       : [],
   };
 }
 
-/** Whether a verified token still says what its session is: the same workspace, scope and second factor. A token from before
- * a move, or from before the person set up or switched off a second factor, is refused until the next refresh (R12). */
+/** Whether a verified token still says what its session is: the same person, workspace, role, custom role, super-admin flag, scope
+ * and second factor. A token from before a move, or from before the person set up or switched off a second factor, is refused until
+ * the next refresh (R12). The person and roles are checked here too, as webx-control's own verify_access does: every change that
+ * takes access away already ends the person's sessions, so this matters only if that ever fails, or a signing key leaks and is used
+ * with a live session's id (C4 step 6 review). */
 export function tokenMatchesSession(c: AccessClaims, s: SessionStatus): boolean {
-  return s.active && s.tenantKey === c.tid && s.scope === c.scope && s.mfa === c.mfa;
+  return s.active && s.tenantKey === c.tid && s.scope === c.scope && s.mfa === c.mfa
+    && s.uid === c.uid && s.role === c.role && s.crole === c.crole && s.sa === c.sa;
 }
 
 // ---------------------------------------------------------------- the broker calls
@@ -308,7 +341,11 @@ export function createBroker(cfg: IdentityConfig, fetchImpl: typeof fetch = fetc
       if (!p) {
         p = call("POST", "/internal/sessions/refresh", { refreshToken }).then((r) => r.data as SessionTokens);
         refreshing.set(refreshToken, p);
-        p.then(() => setTimeout(() => refreshing.delete(refreshToken), 2_000), () => refreshing.delete(refreshToken));
+        // shared only while it is on its way: a refresh token shown after that goes to webx-control, which gives a replaced one an
+        // access token only for its grace and calls it theft after (C4 step 6 review: kept two seconds longer, the new refresh
+        // token went to whoever showed the old one)
+        const done = () => { if (refreshing.get(refreshToken) === p) refreshing.delete(refreshToken); };
+        p.then(done, done);
       }
       return p;
     },

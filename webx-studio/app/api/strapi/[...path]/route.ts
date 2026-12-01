@@ -22,9 +22,9 @@
 // admin/* and content-manager/* for any uid other than the one read-only
 // exception below.
 import { NextRequest, NextResponse } from "next/server";
-import { engineAuth, engineAuthHeaders } from "@/lib/engineAuth";
+import { controlEngineAuth, engineAuth, engineAuthHeaders } from "@/lib/engineAuth";
 import { STRAPI_URL } from "@/lib/config";
-import { controlSession, type ControlSession } from "@/lib/identity";
+import { controlSession, hasControlCookie, type ControlSession } from "@/lib/identity";
 
 // C4 step 6: a person signed in through webx-control has no Strapi token of their own; their calls go with the scheduler's
 // credential, naming them as the one acting (lib/engineAuth.ts). Strapi narrows to them only inside its document service, so
@@ -76,6 +76,10 @@ const ALLOWED_EXACT: Record<string, Set<string>> = {
   "llms.txt": new Set(["GET"]),
   upload: new Set(["POST"]),
 };
+// One path segment as the routes above use them: letters, digits and a few marks, never "." or "..". Next decodes each segment of
+// the catch-all, so "uploads/..%2Fapi%2Fconsole%2Fexport" arrived as ["uploads", "../api/console/export"], which the uploads rule
+// let through and fetch then resolved to /api/console/export (C4 step 6 review).
+const SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._:~@-]{1,200}$/;
 function isAllowed(path: string[], method: string): boolean {
   const joined = path.join("/");
   const exact = ALLOWED_EXACT[joined];
@@ -86,11 +90,16 @@ function isAllowed(path: string[], method: string): boolean {
 }
 
 async function handle(req: NextRequest, path: string[]) {
-  const auth = await engineAuth();
+  if (!path.length || !path.every((seg) => SEGMENT.test(seg))) return NextResponse.json({ error: "Not allowed through this proxy" }, { status: 400 });
+  // A session made by webx-control is looked at once, and everything below follows from that one answer: a second look that came
+  // back empty used to forward the scheduler's credential without the session's limits (C4 step 6 review). Its cookie with no good
+  // session behind it is a 401, never an engine session.
+  const cs = await controlSession();
+  if (!cs && (await hasControlCookie())) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
+  const auth = cs ? await controlEngineAuth(cs) : await engineAuth();
   if (!auth) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
   if (!isAllowed(path, req.method)) return NextResponse.json({ error: "Not allowed through this proxy" }, { status: 403 });
 
-  const cs = auth.acting && !auth.acting.jobId ? await controlSession() : null;
   const rule = cs ? controlRule(path, req.method, cs) : {};
   if (rule.refuse) return NextResponse.json({ error: rule.refuse }, { status: 403 });
   // the query is passed on as sent, except that a webx-control session's workspace replaces any ?tenant= it names
@@ -101,6 +110,10 @@ async function handle(req: NextRequest, path: string[]) {
     query = "?" + search.toString();
   }
   const target = `${STRAPI_URL}/${path.join("/")}${query}`;
+  // and the URL fetch will ask for is that path, not one it resolves to something else
+  if (new URL(target).pathname !== new URL(STRAPI_URL).pathname.replace(/\/$/, "") + "/" + path.join("/")) {
+    return NextResponse.json({ error: "Not allowed through this proxy" }, { status: 400 });
+  }
   const headers: Record<string, string> = engineAuthHeaders("strapi", auth);
   const ct = req.headers.get("content-type");
   if (ct) headers["Content-Type"] = ct; // preserve multipart boundary for file uploads

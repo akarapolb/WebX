@@ -67,6 +67,7 @@ type Lib = {
   id: typeof import("../lib/identity");
   login: typeof import("../app/api/auth/sso/login/route");
   callback: typeof import("../app/api/auth/sso/callback/route");
+  callbackFor: typeof import("../app/api/auth/sso/callback/[tenant]/route");
   verify: typeof import("../app/api/auth/mfa/verify-login/route");
   refresh: typeof import("../app/api/auth/refresh/route");
   sw: typeof import("../app/api/auth/switch/route");
@@ -109,13 +110,21 @@ async function admin(method: string, path: string, body?: unknown) {
 }
 
 /** A whole sign-in: the start, the provider, the callback. Returns the callback's answer. */
+/** The route handler for a callback address: the old SSO's shared one, or a workspace's own (/api/auth/sso/callback/<key>). */
+function callbackHandler(pathname: string): (req: any) => Promise<Response> {
+  const prefix = "/api/auth/sso/callback/";
+  const own = pathname.startsWith(prefix) && pathname.length > prefix.length ? [pathname, pathname.slice(prefix.length)] : null;
+  if (own) return (req) => lib.callbackFor.GET(req, { params: Promise.resolve({ tenant: decodeURIComponent(own[1]) }) });
+  return (req) => lib.callback.GET(req);
+}
+
 async function signIn(jar: Jar, tenant: string, who: string, next = "/content") {
   idp.setNext(who);
   const start = await call(jar, "GET", `/api/auth/sso/login?tenant=${tenant}&next=${encodeURIComponent(next)}`, lib.login.GET);
   assert.ok(start.location?.startsWith(idp.issuer + "/authorize"), `sent to the provider, not ${start.location}`);
   const back = await atProvider(start.location!);
   const u = new URL(back);
-  return call(jar, "GET", u.pathname + u.search, lib.callback.GET);
+  return call(jar, "GET", u.pathname + u.search, callbackHandler(u.pathname));
 }
 
 describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false : `no webx-control build at ${BIN}` }, () => {
@@ -153,6 +162,7 @@ describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false
       id: await import("../lib/identity"),
       login: await import("../app/api/auth/sso/login/route"),
       callback: await import("../app/api/auth/sso/callback/route"),
+      callbackFor: await import("../app/api/auth/sso/callback/[tenant]/route"),
       verify: await import("../app/api/auth/mfa/verify-login/route"),
       refresh: await import("../app/api/auth/refresh/route"),
       sw: await import("../app/api/auth/switch/route"),
@@ -244,7 +254,7 @@ describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false
     const start = await call(j, "GET", "/api/auth/sso/login?tenant=dga", lib.login.GET);
     const back = new URL(await atProvider(start.location!));
     back.searchParams.set("state", "not-the-state");
-    const r = await call(j, "GET", back.pathname + back.search, lib.callback.GET);
+    const r = await call(j, "GET", back.pathname + back.search, callbackHandler(back.pathname));
     assert.match(r.location ?? "", /error=sso_failed/);
     assert.equal(j.get("webx_cs"), undefined);
   });
@@ -288,6 +298,62 @@ describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false
     assert.equal(await lib.id.sessionFromToken(j.get("webx_cs")!.value), null, "and the person's session is over too: someone copied the token");
   });
 
+  // ---- the step 6 review (2026-12-01) ----
+
+  it("a sign-in's answer is taken only on its own workspace's address: the shared one or another workspace's exchanges nothing", async () => {
+    const answerFor = async (tenant: string) => {
+      const j = new Jar();
+      idp.setNext("ann@dga.local");
+      const start = await call(j, "GET", `/api/auth/sso/login?tenant=${tenant}`, lib.login.GET);
+      assert.match(new URL(start.location!).searchParams.get("redirect_uri") ?? "", new RegExp(`/api/auth/sso/callback/${tenant}$`), "each workspace has its own callback address");
+      return { j, back: new URL(await atProvider(start.location!)) };
+    };
+    const a = await answerFor("dga");
+    const shared = await call(a.j, "GET", "/api/auth/sso/callback" + a.back.search, lib.callback.GET);
+    assert.match(shared.location ?? "", /error=sso_expired/);
+    assert.equal(a.j.get("webx_cs"), undefined);
+    const b = await answerFor("dga");
+    const other = await call(b.j, "GET", "/api/auth/sso/callback/pea" + b.back.search, callbackHandler("/api/auth/sso/callback/pea"));
+    assert.match(other.location ?? "", /error=sso_expired/);
+    assert.equal(b.j.get("webx_cs"), undefined);
+  });
+
+  it("a refresh token from someone else's session (planted from a sibling site) is refused, and leaves both sessions as they were", async () => {
+    const mine = new Jar(), theirs = new Jar();
+    await signIn(mine, "dga", "ann@dga.local");
+    await signIn(theirs, "dga", "ann@dga.local");
+    const myAccess = mine.get("webx_cs")!.value;
+    const theirRefresh = theirs.get("webx_cr")!.value;
+    mine.kept.set("webx_cr", { value: theirRefresh, path: "/api/auth", sameSite: "strict", httpOnly: true });
+    const r = await call(mine, "POST", "/api/auth/refresh", lib.refresh.POST);
+    assert.equal(r.res.status, 401);
+    assert.equal(mine.get("webx_cs")!.value, myAccess, "my cookies are not replaced by their session");
+    assert.ok(await lib.id.sessionFromToken(myAccess), "my session goes on");
+    assert.equal((await call(theirs, "POST", "/api/auth/refresh", lib.refresh.POST)).res.status, 200, "and theirs was not used up");
+  });
+
+  it("logging out ends the session even when the access cookie cannot be checked: the refresh token proves which one", async () => {
+    const j = new Jar();
+    await signIn(j, "dga", "ann@dga.local");
+    const sid = (await lib.id.sessionFromToken(j.get("webx_cs")!.value))!.sid;
+    j.kept.set("webx_cs", { value: "not.a.token", path: "/", sameSite: "lax", httpOnly: true });
+    const r = await call(j, "POST", "/api/auth/logout", lib.logout.POST);
+    assert.equal(r.res.status, 200);
+    const st = await realFetch(`${CONTROL}/internal/sessions/${sid}`, { headers: { authorization: `Bearer ${BROKER}` } }).then((x) => x.json());
+    assert.equal(st.data.active, false);
+  });
+
+  it("signing in again in the same browser ends the session it had, not only its cookies", async () => {
+    const j = new Jar();
+    await signIn(j, "dga", "ann@dga.local");
+    const before = (await lib.id.sessionFromToken(j.get("webx_cs")!.value))!.sid;
+    await signIn(j, "dga", "ann@dga.local");
+    const after = (await lib.id.sessionFromToken(j.get("webx_cs")!.value))!.sid;
+    assert.notEqual(after, before);
+    const st = await realFetch(`${CONTROL}/internal/sessions/${before}`, { headers: { authorization: `Bearer ${BROKER}` } }).then((x) => x.json());
+    assert.equal(st.data.active, false, "a copy of the old cookies opens nothing");
+  });
+
   it("a person with a second factor gives it before any session exists; a wrong code is refused and the right one signs in", async () => {
     // set up an authenticator for ann, through her own session (webx-control's /api/auth/mfa/*)
     const j = new Jar();
@@ -305,7 +371,8 @@ describe("signing in through webx-control, end to end", { skip: HAVE_BIN ? false
     assert.equal(waiting.location, `${STUDIO}/login?mfa=control&next=${encodeURIComponent("/media")}`);
     assert.equal(k.get("webx_cs"), undefined, "no session before the code");
     const cp = k.get("webx_cp");
-    assert.ok(cp && cp.path === "/api/auth" && cp.sameSite === "strict" && cp.httpOnly, "only the pending sign-in's opaque id waits, for /api/auth");
+    // Path=/ so that in production it carries the __Host- prefix, which no other site of the same parent domain can set
+    assert.ok(cp && cp.path === "/" && cp.sameSite === "strict" && cp.httpOnly, "only the pending sign-in's opaque id waits, Strict and httpOnly");
     const wrong = await call(k, "POST", "/api/auth/mfa/verify-login", lib.verify.POST, { code: "000000" });
     assert.equal(wrong.res.status, 401);
     assert.equal((await wrong.res.json()).error, "Incorrect code");

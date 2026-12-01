@@ -11,7 +11,7 @@
 // credential put in place with withServiceToken must keep winning over the person's own session, as it does now.
 import "server-only";
 import { actingSession, serviceTokenOverride, sessionToken } from "./strapi";
-import { controlSession } from "./identity";
+import { controlSession, hasControlCookie, type ControlSession } from "./identity";
 import { schedulerStrapiToken } from "./serviceCredentials";
 
 /** The engines these credentials are for. */
@@ -47,13 +47,18 @@ export async function engineAuth(engine: EngineKind = "strapi"): Promise<EngineA
   // a credential put in place with withServiceToken (bookkeeping, the release scheduler, a background job) keeps winning
   if (serviceTokenOverride()) return legacyEngineAuth();
   const cs = await controlSession();
-  if (cs) {
-    if (engine !== "strapi" || cs.scope !== "full") return null;
-    const credential = await schedulerStrapiToken();
-    if (!credential) return null;
-    return { credential, acting: { email: cs.email, tenantKey: cs.tenantKey } };
-  }
+  if (cs) return engine === "strapi" ? controlEngineAuth(cs) : null;
+  // a webx-control cookie whose session is not good is never an engine session (fail closed)
+  if (await hasControlCookie()) return null;
   return legacyEngineAuth();
+}
+
+/** The credential for a session made by webx-control that the caller has already resolved: the scheduler's, naming the person and
+ * the session's workspace. None for a session that may only set up a second factor. */
+export async function controlEngineAuth(cs: ControlSession): Promise<EngineAuth | null> {
+  if (cs.scope !== "full") return null;
+  const credential = await schedulerStrapiToken();
+  return credential ? { credential, acting: { email: cs.email, tenantKey: cs.tenantKey } } : null;
 }
 
 /** The session cookie's token, or a withServiceToken credential; inside a background job, plus the job's owner. */

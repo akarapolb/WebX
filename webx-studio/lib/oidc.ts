@@ -94,7 +94,16 @@ export async function assertIssuerHostIsPublic(issuerUrl: string): Promise<void>
   }
 }
 
+/** An issuer that is a discovery document's own address ("/.well-known/" in it): openid-client fetches such a URL as given and
+ * then does not compare the `issuer` the document declares with it, so the document could claim another workspace's provider and
+ * have a code meant for that provider exchanged at its own token endpoint (an OIDC mix-up, found in the C4 step 6 review). An
+ * issuer is the provider's own identifier; discovery is found under it. */
+export function issuerIsDiscoveryAddress(issuerUrl: string): boolean {
+  try { return new URL(issuerUrl).pathname.includes("/.well-known/"); } catch { return true; }
+}
+
 async function discover(cfg: OidcTenantConfig) {
+  if (issuerIsDiscoveryAddress(cfg.issuerUrl)) throw new Error("An issuer is the provider's identifier, not a discovery document's address");
   await assertIssuerHostIsPublic(cfg.issuerUrl);
   // oauth4webapi (openid-client's underlying library) refuses plain HTTP by
   // default — a real safeguard, kept on in production. Local dev/testing

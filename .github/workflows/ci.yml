@@ -256,9 +256,10 @@ jobs:
           WEBX_CONTROL_ADMIN_TOKEN: ci-audit-admin-token
           WEBX_PII_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           # C4 step 6: Studio signs people in through webx-control (identity-control-plane.spec.ts); the providers' client
-          # secrets are sealed under a key of control's own, a throwaway one here
+          # secrets are sealed under a key of control's own, a throwaway one here. Access tokens last 60 seconds (--token-ttl), so
+          # the spec sees one run out for real; only sessions made by webx-control use them, and no other spec makes one.
           WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
-        run: WEBX_CONTROL_SECRET_KEY="$(openssl rand -base64 32)" ./target/release/webx-control --db /tmp/control.db --port 1400 > /tmp/control.log 2>&1 &
+        run: WEBX_CONTROL_SECRET_KEY="$(openssl rand -base64 32)" ./target/release/webx-control --db /tmp/control.db --port 1400 --token-ttl 60 > /tmp/control.log 2>&1 &
       - name: Wait for Strapi to finish booting and seeding
         run: |
           for i in $(seq 1 90); do

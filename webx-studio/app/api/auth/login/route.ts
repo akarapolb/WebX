@@ -4,7 +4,7 @@ import { strapiLogin } from "@/lib/strapi";
 import { wordpressLogin } from "@/lib/wordpress";
 import { SESSION_COOKIE, SESSION_TTL, REFRESH_COOKIE, REFRESH_TTL, ENGINE_COOKIE, MFA_PENDING_COOKIE, MFA_PENDING_TTL } from "@/lib/config";
 import { isMfaEnabled, rosterTenantKeyOf } from "@/lib/cms/governance";
-import { clearControlCookies, identity } from "@/lib/identity";
+import { clearControlCookies, endCurrentControlSession, identity } from "@/lib/identity";
 
 /** C4 step 6, WEBX_CONTROL_IDENTITY=control: a member of a workspace that signs in only through webx-control (its mode is
  * "control") may not use the old password sign-in. Decided before the password is tried, and refused when webx-control cannot
@@ -13,11 +13,15 @@ import { clearControlCookies, identity } from "@/lib/identity";
 async function passwordRefusedFor(email: string): Promise<NextResponse | null> {
   const w = identity();
   if (!w || w.cfg.mode !== "control") return null;
-  const key = await rosterTenantKeyOf(String(email)).catch(() => null);
+  const unavailable = () => NextResponse.json({ error: "Sign-in is temporarily unavailable — please try again shortly." }, { status: 503 });
+  // the workspace list has to be read for this: when it cannot be, nobody is let in by password (C4 step 6 review: an empty list
+  // read as "on no workspace's roster", which let everyone in)
+  let key: string | null;
+  try { key = await rosterTenantKeyOf(String(email)); } catch { return unavailable(); }
   if (!key) return null;
   let ws;
   try { ws = await w.broker.workspace(key); }
-  catch { return NextResponse.json({ error: "Sign-in is temporarily unavailable — please try again shortly." }, { status: 503 }); }
+  catch { return unavailable(); }
   if (ws?.mode !== "control") return null;
   return NextResponse.json({ error: "This workspace signs in with your organisation's account.", tenant: key, reason: "legacy_password_refused" }, { status: 403 });
 }
@@ -44,6 +48,16 @@ export async function POST(req: Request) {
       if ("network" in res) return NextResponse.json({ error: "Cannot reach WordPress. Make sure it is running." }, { status: 502 });
       return NextResponse.json({ error: "Invalid username or application password" }, { status: 401 });
     }
+    // a WordPress account whose e-mail is on the roster of a workspace that signs in only through webx-control does not get an
+    // old-style session either (the check needs the account's e-mail, which WordPress gives once the password is right)
+    const wpEmail = typeof res.user?.email === "string" ? res.user.email : "";
+    if (wpEmail) {
+      const refused = await passwordRefusedFor(wpEmail);
+      if (refused) return refused;
+    } else if (identity()?.cfg.mode === "control") {
+      return NextResponse.json({ error: "This account has no e-mail address to check its workspace's sign-in by." }, { status: 403 });
+    }
+    await endCurrentControlSession();
     clearControlCookies(jar);
     jar.set(SESSION_COOKIE, res.token, { ...base, maxAge: SESSION_TTL });
     jar.set(ENGINE_COOKIE, "wordpress", { ...base, maxAge: SESSION_TTL });
@@ -87,6 +101,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ mfaRequired: true });
   }
   // Token is stored httpOnly — it never reaches client JavaScript (BFF security model).
+  await endCurrentControlSession();
   clearControlCookies(jar);
   jar.set(SESSION_COOKIE, res.token, { ...base, maxAge: SESSION_TTL });
   jar.set(ENGINE_COOKIE, "strapi", { ...base, maxAge: SESSION_TTL });
