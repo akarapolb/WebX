@@ -100,9 +100,9 @@
     },
     "engine": {
       "type": "enumeration",
-      "enum": ["strapi", "wordpress"],
+      "enum": ["strapi", "wordpress", "rust"],
       "default": "strapi",
-      "description": "Which CmsAdapter this tenant's own content lives in (Phase 6). The tenant record itself always lives in Strapi regardless."
+      "description": "Which CmsAdapter this tenant's own content lives in (Phase 6; rust from R3). The tenant record itself always lives in Strapi regardless."
     },
     "publicTemplate": {
       "type": "enumeration",

@@ -13,7 +13,7 @@ import { adminTenantFor, resolveCustomRolePerms } from './utils/custom-role';
 import { auditedByWebx } from './utils/governed-audit';
 import { acting as actingWiring, actingConfig, validTenantKey, verifyActingToken, type ActingClaims } from './utils/webx-token';
 import { actingAccess, contentActionOf, policyRoleName } from './utils/acting-rules';
-import { isServiceAccount } from './utils/service-accounts';
+import { isServiceAccount, workspaceOfServiceAccount } from './utils/service-accounts';
 
 /** content type ที่ผูกกับ tenant (ต้อง scope) — exported so
  * api/internal/controllers/internal.ts's tenantOf() can validate its own
@@ -190,6 +190,12 @@ async function actingIdentity(strapi: any, reqCtx: any): Promise<Acting | null> 
   const token = requestHeader(reqCtx, 'x-webx-acting');
   const email = requestHeader(reqCtx, 'x-webx-acting-email').toLowerCase();
   const tenantKey = requestHeader(reqCtx, 'x-webx-acting-tenant');
+  // C4 step 10: a workspace's own service account acts only for someone in that workspace, on webx-control's token: on its own it
+  // may do nothing (a credential that leaks gives nothing), and the old unsigned headers are not for it
+  const ownWorkspace = workspaceOfServiceAccount(reqCtx?.state?.user?.email);
+  if (ownWorkspace && !token) {
+    throw new errors.ForbiddenError("A workspace's service account acts only for someone, on webx-control's token (X-WebX-Acting).");
+  }
   if (!token && !email && !tenantKey) return null;
   if (!isServiceAccount(reqCtx?.state?.user?.email)) return null;
   const cfg = actingConfig();
@@ -198,6 +204,7 @@ async function actingIdentity(strapi: any, reqCtx: any): Promise<Acting | null> 
     const v = await verifyActingToken(token, actingWiring(cfg).keyFor, Math.floor(Date.now() / 1000));
     if (v.ok === false) throw new errors.ForbiddenError(`The acting token is not good: ${(v as { why: string }).why}.`);
     const c = (v as { claims: ActingClaims }).claims;
+    if (ownWorkspace && ownWorkspace !== c.tenantKey) throw new errors.ForbiddenError('This service account acts only in its own workspace.');
     // the old headers, sent beside it for a Strapi from before step 8, have to say the same
     if ((email && email !== c.email) || (tenantKey && tenantKey !== c.tenantKey)) throw new errors.ForbiddenError('The acting headers do not match the token.');
     const tenant = await tenantByKey(strapi, c.tenantKey);
@@ -269,9 +276,16 @@ export default {
    */
   register({ strapi }: { strapi: Core.Strapi }) {
     (strapi.documents as any).use(async (context: any, next: any) => {
-      if (!SCOPED.has(context.uid)) return next();
-      const action = context.action;
       const reqCtx: any = (strapi as any).requestContext?.get?.();
+      if (!SCOPED.has(context.uid)) {
+        // C4 step 10: a workspace's own service account reaches its workspace's content and nothing else (the workspaces' records,
+        // field policies, custom roles and the rest are Studio's bookkeeping, made with the shared account)
+        if (workspaceOfServiceAccount(reqCtx?.state?.user?.email)) {
+          throw new errors.ForbiddenError("A workspace's service account reaches only the workspace's content.");
+        }
+        return next();
+      }
+      const action = context.action;
       const acting = await actingIdentity(strapi, reqCtx);
       const adminEmail = acting ? acting.email : reqCtx?.state?.user?.email;
       const adminUser = acting ? acting.user : reqCtx?.state?.user;

@@ -13,10 +13,11 @@ import "server-only";
 import { actingSession, serviceTokenOverride, sessionToken } from "./strapi";
 import { controlSession, hasControlCookie, identity, type ControlSession } from "./identity";
 import { schedulerStrapiToken, schedulerWpToken } from "./serviceCredentials";
-import { wordpressChecksActing } from "./controlEngines";
+import { rustChecksActing, wordpressChecksActing } from "./controlEngines";
+import { workspaceCredential } from "./workspaceCredentials";
 
 /** The engines these credentials are for. */
-export type EngineKind = "strapi" | "wordpress";
+export type EngineKind = "strapi" | "wordpress" | "rust";
 
 /** Who an engine call is made for, when its credential is not that person's own. In the legacy implementation only a
  * background job has one: the scheduler's credential, acting as the job's owner. Not to be confused with lib/strapi.ts's
@@ -66,9 +67,28 @@ export async function engineAuth(engine: EngineKind = "strapi"): Promise<EngineA
 export async function controlEngineAuth(cs: ControlSession, engine: EngineKind = "strapi"): Promise<EngineAuth | null> {
   if (cs.scope !== "full") return null;
   if (engine === "wordpress" && !wordpressChecksActing()) return null;
-  const credential = engine === "wordpress" ? await schedulerWpToken() : await schedulerStrapiToken();
-  if (!credential) return null;
+  // R3: the Rust engine, on the workspace's own write token and the acting token, both required (it has no shared account)
+  if (engine === "rust") {
+    if (!rustChecksActing()) return null;
+    const rustToken = await actingToken(`s:${cs.sid}:${cs.tenantKey}`, { sessionId: cs.sid, tenantKey: cs.tenantKey });
+    let write: string | null;
+    try { write = await workspaceCredential(cs.tenantKey, "rust"); } catch { return null; }
+    if (!write || !rustToken) return null;
+    return { credential: write, acting: { email: cs.email, tenantKey: cs.tenantKey, token: rustToken } };
+  }
   const token = await actingToken(`s:${cs.sid}:${cs.tenantKey}`, { sessionId: cs.sid, tenantKey: cs.tenantKey });
+  // C4 step 10: the workspace's own service account where it has one (lib/workspaceCredentials.ts), which the engines believe for
+  // that workspace only and refuse without a token; one that cannot be used refuses the call rather than falling back to the shared
+  // account. A workspace with none keeps the shared account
+  let own: string | null;
+  try {
+    own = await workspaceCredential(cs.tenantKey, engine);
+  } catch {
+    return null;
+  }
+  if (own && !token) return null;
+  const credential = own ?? (engine === "wordpress" ? await schedulerWpToken() : await schedulerStrapiToken());
+  if (!credential) return null;
   if (engine === "wordpress" && !token) return null;
   return { credential, acting: { email: cs.email, tenantKey: cs.tenantKey, ...(token ? { token } : {}) } };
 }
@@ -118,6 +138,8 @@ export function engineAuthHeaders(engine: EngineKind, auth: EngineAuth): Record<
   if (engine === "wordpress") {
     return { Authorization: "Basic " + auth.credential, ...(auth.acting?.token ? { "X-WebX-Acting": auth.acting.token } : {}) };
   }
+  // the Rust engine believes the signed token alone, as WordPress does (rust-engine/src/acting.rs)
+  if (engine === "rust") return { Authorization: "Bearer " + auth.credential, ...(auth.acting?.token ? { "X-WebX-Acting": auth.acting.token } : {}) };
   // the signed token where there is one (C4 step 8), and the old headers beside it, for a Strapi from before step 8 (which knows
   // only them) and for a workspace still on the old way (where Strapi believes them)
   const acting: Record<string, string> = auth.acting

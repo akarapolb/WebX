@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { actingConfig, createKeySet, createModeLookup, parseJwks, verifyActingToken, LEEWAY_SECS } from '../src/utils/webx-token';
 import { actingAccess, contentActionOf, policyRoleName } from '../src/utils/acting-rules';
-import { isServiceAccount, serviceAccounts } from '../src/utils/service-accounts';
+import { isServiceAccount, serviceAccounts, workspaceOfServiceAccount } from '../src/utils/service-accounts';
 
 const { privateKey: KEY, publicKey: PUB } = crypto.generateKeyPairSync('ed25519');
 const JWK = PUB.export({ format: 'jwk' }) as { x: string };
@@ -154,4 +154,16 @@ test("the service accounts: the scheduler's, and any named in WEBX_SERVICE_ACCOU
   assert.equal(isServiceAccount('SVC-DGA@ops.local', env), true);
   assert.equal(isServiceAccount('dga-editor@dga.local', env), false);
   assert.equal(isServiceAccount(undefined, env), false);
+});
+
+test("a workspace's own service account (C4 step 10): svc-<key> at the service domain, believed for that workspace only", () => {
+  assert.equal(workspaceOfServiceAccount('svc-dga@svc.webx.internal', {}), 'dga');
+  assert.equal(workspaceOfServiceAccount('SVC-DGA@SVC.WEBX.INTERNAL', {}), 'dga');
+  assert.equal(workspaceOfServiceAccount('svc-dga@ops.local', {}), null, 'another domain is an ordinary account');
+  assert.equal(workspaceOfServiceAccount('svc-dga@ops.local', { WEBX_SERVICE_ACCOUNT_DOMAIN: 'ops.local' }), 'dga');
+  assert.equal(workspaceOfServiceAccount('svc-@svc.webx.internal', {}), null);
+  assert.equal(workspaceOfServiceAccount('svc-Not A Key@svc.webx.internal', {}), null);
+  assert.equal(workspaceOfServiceAccount('dga-editor@dga.local', {}), null);
+  assert.equal(workspaceOfServiceAccount(undefined, {}), null);
+  assert.equal(isServiceAccount('svc-pea@svc.webx.internal', {}), true, 'it may carry an acting token');
 });

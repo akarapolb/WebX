@@ -880,6 +880,41 @@ workspace is still `legacy`.** What was built, and where it differs from the lis
 - Proof: leak test: workspace A's credential with workspace B's acting token gets 403 from every engine; rotation with no
   downtime. Rollback: unset = shared credential.
 
+**Step 10 status, 2026-12-01: built and tested; off until an operator gives a workspace its own credential, and every workspace is
+still `legacy`.** What was built, and where it differs from the list:
+- webx-control (`src/credentials.rs`): table `engine_credentials` (workspace, engine, the account's name, the secret sealed under
+  `engine-credential:<key>:<kind>` with control's own key, made and rotated times). `GET|PUT /admin/engines/<key>/credential` and
+  `DELETE .../credential/<kind>` for the operator (a list never carries a secret); `GET /internal/engines/<key>/credential/<kind>` for
+  Studio with the broker credential only, every read a row in the audit table (as every set, rotation and removal, never with the
+  secret), at most 60 a minute per workspace and engine. A credential names the workspace's own service account, or it is refused.
+- The service accounts are the workspace's by name, which the engines read the workspace from: Strapi's admin `svc-<key>@<domain>`
+  (an Editor; `WEBX_SERVICE_ACCOUNT_DOMAIN`, `svc.webx.internal` unless set), WordPress's user `svc-<key>` (an editor, with an
+  application password of its own), the Rust engine's per-tenant write token (its label is the name). **Differs:** the list put the
+  service admin in the workspace's roster; the name does it instead, so nothing an administrator changes in a roster moves it.
+- The engines believe such an account for its own workspace only, and **refuse it without a token** ("a credential alone refused"):
+  Strapi's document hook (and the old unsigned headers are not for it, and nothing outside the workspace-scoped types:
+  the workspaces' records, field policies, custom roles and the rest stay the shared account's bookkeeping), and
+  `webx-identity.php` in WordPress (every REST call). So a workspace's credential that leaks gives nothing on its own, and never
+  another workspace, whatever token comes with it. Studio refuses to make people whose names start with `svc-`.
+- Studio (`lib/workspaceCredentials.ts`): a person's calls, and a job webx-control holds, in a workspace that has its own credential
+  go on that account with the token; one that cannot be had or is turned down refuses the call rather than falling back to the shared
+  account. A workspace with none keeps the shared account (**rollback: take the credential away**). A Strapi session is kept 20
+  minutes, a WordPress application password and "none" 2. Bookkeeping, the release publisher and the operators keep the shared
+  accounts: **differs**, those are removed later (with step 11), since Studio's bookkeeping reaches every workspace.
+- `webx-control/tools/engine-credentials.mjs`: `provision` makes (or takes up) the workspace's account and keeps its secret in
+  webx-control; `rotate` gives it a new one with no downtime (Strapi: the sessions Studio holds keep working until they end;
+  WordPress: the new application password goes to webx-control first and the old one is withdrawn after `--grace` seconds, 300 unless
+  set); `remove` is the rollback; `rust` keeps a token `webx-read-engine token` made, and the Rust engine gained
+  `webx-read-engine revoke --tenant <key> [--label <l>]`. Each has `--dry-run`.
+- Proof: webx-control's unit tests (sealing per workspace and engine, the names, audit rows without the secret) and
+  `tools/sessions-test.mjs` on the real binary (the routes, the credentials that may read, 404 for none, rotation, audit, the limit,
+  removal); Studio's `tests/identity.test.ts` (the workspace's account with the token, none without a token, refused when it cannot be
+  had, the shared account for a workspace with none); in CI against a real Strapi and a real WordPress, the leak test: the tool
+  provisions the workspace's account through a stand-in webx-control, which then writes for the person its own workspace's token
+  names, is refused with another workspace's token and on its own (and, in Strapi, with the old headers and on the workspaces'
+  records), and is rotated with the session already held still working and the old secret refused; the Rust engine's unit test for
+  `revoke`.
+
 **Step 11 - retire the legacy path** (only after every workspace has been on `control` for the agreed soak, D23).
 - Shadow Strapi accounts set inactive and the `sso-credential` rows deleted; `WEBX_ENCRYPTION_KEY` rotated; Strapi's
   `mfa-enrollment` rows kept read-only 30 days, then deleted; legacy login routes answer 410; `docs/engine-contract.md`

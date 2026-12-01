@@ -18,6 +18,7 @@ import crypto from "node:crypto";
 import { PNG_1X1 } from "./suite";
 
 const env = (k: string) => process.env[k] || "";
+const env_ = env;
 const URL_ = env("CONFORMANCE_WP_URL").replace(/\/$/, "");
 const PORT = Number(env("CONFORMANCE_CONTROL_PORT") || 0);
 const ENGINE_TOKEN = env("CONFORMANCE_ENGINE_TOKEN");
@@ -34,6 +35,10 @@ const KID = Buffer.from(JWK.x, "base64url").subarray(0, 8).toString("base64url")
 const { privateKey: OTHER_KEY } = crypto.generateKeyPairSync("ed25519");
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const nowSecs = () => Math.floor(Date.now() / 1000);
+
+const ADMIN = "conformance-control-admin";
+/** What the operator's tool kept in the stand-in webx-control, by "<workspace>:<engine>" (C4 step 10). */
+const credentials: Record<string, { kind: string; principal: string; secret: string }> = {};
 
 // the workspaces' custom roles, as webx-control keeps a copy of them (records "custom-role")
 const CUSTOM_ROLES: Record<string, unknown[]> = {
@@ -79,11 +84,25 @@ describe("WordPress believes who is acting only from webx-control's signed token
   }
   const titles = (r: { json: any }) => (Array.isArray(r.json) ? r.json : []).map((p: any) => p.title?.raw ?? p.title?.rendered ?? "");
   const list = (t: string) => wp("GET", `/wp/v2/${TYPE}?context=edit&per_page=100&status=draft,publish&search=${prefix}`, t);
+  const list2 = (t: string | undefined, as: string) => wp("GET", `/wp/v2/${TYPE}?context=edit&per_page=100&status=draft,publish&search=${prefix}`, t, undefined, as);
 
   before(async () => {
     control = http.createServer((req, res) => {
       const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       if (req.url === "/.well-known/jwks.json") return send(200, { keys: [{ kty: "OKP", crv: "Ed25519", alg: "EdDSA", use: "sig", kid: KID, x: JWK.x }] });
+      // C4 step 10: the operator's tool keeps a workspace's own engine credential here (webx-control/tools/engine-credentials.mjs)
+      const kept = /^\/admin\/engines\/([a-z0-9-]+)\/credential$/.exec(req.url || "");
+      if (kept && req.method === "PUT") {
+        if (req.headers.authorization !== `Bearer ${ADMIN}`) return send(401, { error: "the admin token" });
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          const body = JSON.parse(raw || "{}");
+          credentials[`${kept[1]}:${body.kind}`] = body;
+          send(200, { data: [] });
+        });
+        return;
+      }
       const m = /^\/engine\/tenants\/([a-z0-9-]+)\/custom-roles$/.exec(req.url || "");
       if (m) {
         if (req.headers.authorization !== `Bearer ${ENGINE_TOKEN}`) return send(401, { error: "the engine credential" });
@@ -101,8 +120,13 @@ describe("WordPress believes who is acting only from webx-control's signed token
     }
   });
 
+  let svcUserId = 0;
   after(async () => {
     for (const m of made.reverse()) await wp("DELETE", `/wp/v2/${m.type}/${m.id}?force=true`).catch(() => {});
+    if (svcUserId) {
+      const me = await wp("GET", "/wp/v2/users/me");
+      await wp("DELETE", `/wp/v2/users/${svcUserId}?force=true&reassign=${me.json?.id}`).catch(() => {});
+    }
     await new Promise<void>((ok) => control?.close(() => ok()));
   });
 
@@ -205,6 +229,36 @@ describe("WordPress believes who is acting only from webx-control's signed token
     assert.equal((await wp("GET", `/wp/v2/posts/${post.json.id}/revisions`, editor())).status, 403, "an entry's revisions");
     // without a token the account is the scheduler's own, as before (step 10 scopes that)
     assert.equal((await wp("GET", "/wp/v2/users/me?context=edit")).status, 200);
+  });
+
+  it("a workspace's own service account (C4 step 10): for its own workspace only, only with a token, rotated with no downtime", async () => {
+    const env = {
+      WEBX_CONTROL_URL: `http://127.0.0.1:${PORT}`, WEBX_CONTROL_ADMIN_TOKEN: ADMIN, WORDPRESS_URL: URL_,
+      WORDPRESS_OPERATOR_USER: env_("CONFORMANCE_WP_SERVICE_USER"), WORDPRESS_OPERATOR_APP_PASSWORD: env_("CONFORMANCE_WP_SERVICE_APP_PASSWORD"),
+    };
+    const tool: any = await import("../../../webx-control/tools/engine-credentials.mjs");
+    const quiet = () => {};
+    const provisioned = await tool.provision({ tenant: MAIN, engine: "wordpress", env, log: quiet });
+    svcUserId = provisioned.id;
+    const first = { ...credentials[`${MAIN}:wordpress`] };
+    assert.equal(first.principal, `svc-${MAIN}`, "the operator's tool kept the workspace's account in webx-control");
+    const svc = Buffer.from(`${first.principal}:${first.secret}`).toString("base64");
+    // with its own workspace's token it works for the person the token names
+    const r = await create(editor(), `${prefix} through the workspace's own account`, {}, svc);
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    // workspace A's credential with workspace B's token: refused (the leak test)
+    assert.equal((await list2(otherEditor(), svc)).status, 403, "another workspace's token");
+    assert.equal((await create(otherEditor(), `${prefix} svc elsewhere`, { wtenant: [terms[OTHER]] }, svc)).status, 403);
+    // on its own, nothing
+    assert.equal((await list2(undefined, svc)).status, 403, "a credential alone");
+    assert.equal((await create(undefined as unknown as string, `${prefix} svc alone`, {}, svc)).status, 403);
+    // rotated with no wait here (Studio waits out its two minutes in real use): the new password works, the old one is withdrawn
+    await tool.rotate({ tenant: MAIN, engine: "wordpress", env, graceSecs: 0, log: quiet });
+    const second = credentials[`${MAIN}:wordpress`];
+    assert.notEqual(second.secret, first.secret);
+    const svc2 = Buffer.from(`${second.principal}:${second.secret}`).toString("base64");
+    assert.equal((await list2(editor(), svc2)).status, 200);
+    assert.ok([401, 403].includes((await list2(editor(), svc)).status), "the old application password is withdrawn");
   });
 
   it("another account's token is ignored: it acts as itself", async () => {

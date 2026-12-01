@@ -36,6 +36,9 @@
 //!                                                           the same; a change also needs the acting administrator's access token
 //!                                                           (X-WebX-Access-Token), see members.rs (step 7)
 //!   GET /engine/users/<email>, /engine/roles, /engine/tenants/<key>/custom-roles   WEBX_CONTROL_ENGINE_TOKEN (read-only)
+//!   GET|PUT /admin/engines/<key>/credential, DELETE .../credential/<kind>   a workspace's own engine credential (C4 step 10,
+//!                                                           credentials.rs), the admin token; GET /internal/engines/<key>/credential/<kind>
+//!                                                           reads it for Studio with the broker credential (audited, limited)
 //!   webx-control keygen                                     prints 32 random bytes, base64: a WEBX_CONTROL_SIGNING_KEY or WEBX_CONTROL_SECRET_KEY
 
 mod assist;
@@ -51,6 +54,7 @@ mod mfa;
 mod outbox;
 mod pii;
 mod captcha;
+mod credentials;
 mod identity;
 mod jobs;
 mod roles;
@@ -951,7 +955,30 @@ async fn admin(State(app): State<Shared>, method: axum::http::Method, headers: H
                 },
             }
         }
-        // the workspace, its sign-in settings, its form settings and every session in it go together, or none of them does
+        // a workspace's own engine credential (C4 step 10, credentials.rs): what is kept (never a secret), set or rotate, take away
+        ("GET", ["engines", key, "credential"]) => match credentials::list(&conn, key) {
+            Ok(l) => Json(json!({"data": l})).into_response(),
+            Err(m) => fail(m),
+        },
+        ("PUT", ["engines", key, "credential"]) => {
+            let v: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "ValidationError", "body is not JSON"),
+            };
+            match credentials::put(&conn, app.secrets.as_ref(), key, &v, now_secs()) {
+                Ok(created) => {
+                    let l = credentials::list(&conn, key).unwrap_or_default();
+                    (if created { StatusCode::CREATED } else { StatusCode::OK }, Json(json!({"data": l}))).into_response()
+                }
+                Err(r) => refused(r),
+            }
+        }
+        ("DELETE", ["engines", key, "credential", kind]) => match credentials::remove(&conn, key, kind, now_secs()) {
+            Ok(true) => Json(json!({"data": null})).into_response(),
+            Ok(false) => not_found(),
+            Err(m) => fail(m),
+        },
+        // the workspace, its sign-in settings, its form settings, its engine credentials and every session in it go together, or none
         ("DELETE", ["tenants", key]) => {
             let removed = (|| -> Result<bool, String> {
                 let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -960,6 +987,7 @@ async fn admin(State(app): State<Shared>, method: axum::http::Method, headers: H
                 }
                 sessions::workspace_removed(&tx, key, now_secs())?;
                 form_settings::delete(&tx, key)?;
+                credentials::workspace_removed(&tx, key)?;
                 tx.commit().map_err(|e| e.to_string())?;
                 Ok(true)
             })();
@@ -1116,6 +1144,7 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
     let identity_route = matches!(
         parts.as_slice(),
         ["token"] | ["engine-token"] | ["sessions", ..] | ["users", _, "revoke"] | ["tenants", _, "identity"] | ["tenants", _, "settings"] | ["tenants", _, "members", ..]
+            | ["engines", _, "credential", _]
     );
     let allowed = if identity_route && (app.auth.is_some() || parts[0] != "token") {
         check_token(app.auth, &headers, "the identity API is off: start with WEBX_CONTROL_AUTH_TOKEN set")
@@ -1240,6 +1269,18 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
             Ok(None) => not_found(),
             Err(m) => fail(m),
         },
+        // a workspace's own engine credential, for Studio's calls there (C4 step 10, credentials.rs): every read audited, and at most 60 a
+        // minute per workspace and engine (Studio keeps one a few minutes). 404 when the workspace has none: the shared account serves
+        ("GET", ["engines", key, "credential", kind]) => {
+            if !app.limiter.lock().unwrap().allow_up_to(&format!("engine-credential:{key}:{kind}"), now_ms(), 60) {
+                return refused(sessions::Refusal::new(429, "rate_limited", "too many reads of this credential: keep it a few minutes"));
+            }
+            match credentials::read(&conn, app.secrets.as_ref(), key, kind, "studio", now_secs()) {
+                Ok(Some(j)) => Json(json!({"data": j})).into_response(),
+                Ok(None) => not_found(),
+                Err(r) => refused(r),
+            }
+        }
         // the 60-second token an engine verifies: {sessionId, tenantKey?} for a person; {purpose: "job", jobId, ownerEmail?, tenantKey?} for a
         // job a worker is running, made out to the stored job's owner and workspace (named ones have to be the same)
         ("POST", ["engine-token"]) => {
@@ -1621,6 +1662,7 @@ fn open_database(target: &str) -> Result<db::Connection, String> {
     batch(files::DDL)?;
     batch(outbox::DDL)?;
     batch(form_settings::DDL)?;
+    batch(credentials::DDL)?;
     Ok(conn)
 }
 

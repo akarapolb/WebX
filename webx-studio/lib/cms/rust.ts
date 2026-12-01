@@ -15,7 +15,17 @@ export type RustAdapterConfig = {
   baseUrl: string;
   /** a token from `webx-read-engine token --tenant <key>` */
   token: () => string | Promise<string>;
+  /** more headers for every call: who it is for (X-WebX-Acting, webx-control's signed token), where the engine checks that */
+  headers?: () => Record<string, string> | Promise<Record<string, string>>;
 };
+
+/** The engine scopes every call to its token's tenant, so the tenant Studio's governance stamps on a write, or filters a list by,
+ * says nothing more: it is taken out here rather than sent as a field the content model does not have. */
+function withoutTenant<T>(data: T): T {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const { tenant: _t, tenantKey: _k, ...rest } = data as Record<string, unknown>;
+  return rest as T;
+}
 
 export function createRustAdapter(cfg: RustAdapterConfig): CmsAdapter {
   const base = cfg.baseUrl.replace(/\/$/, "");
@@ -24,7 +34,7 @@ export function createRustAdapter(cfg: RustAdapterConfig): CmsAdapter {
   async function call(method: string, path: string, body?: unknown, raw?: { body: Blob; type: string }): Promise<any> {
     const r = await fetch(`${base}/write/${path}`, {
       method,
-      headers: { Authorization: `Bearer ${await cfg.token()}`, ...(raw ? { "Content-Type": raw.type } : body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      headers: { Authorization: `Bearer ${await cfg.token()}`, ...((await cfg.headers?.()) ?? {}), ...(raw ? { "Content-Type": raw.type } : body !== undefined ? { "Content-Type": "application/json" } : {}) },
       body: raw ? raw.body : body !== undefined ? JSON.stringify(body) : undefined,
       cache: "no-store",
     });
@@ -54,7 +64,7 @@ export function createRustAdapter(cfg: RustAdapterConfig): CmsAdapter {
     if (q.status) parts.push("status=" + q.status);
     if (q.q && q.q.trim()) parts.push("_q=" + encodeURIComponent(q.q.trim()));
     if (q.locale) parts.push("locale=" + encodeURIComponent(q.locale));
-    for (const f of q.filter || []) {
+    for (const f of (q.filter || []).filter((f) => f.field !== "tenant" && !f.field.startsWith("tenant."))) {
       const path = f.field.split(".").map((seg) => "[" + seg + "]").join("");
       parts.push("filters" + path + "[$" + f.op + "]=" + encodeURIComponent(String(f.value)));
     }

@@ -11,6 +11,7 @@
 //! docs/target-architecture.md track R2); `--db` then starts the engine from
 //! that store instead of the export file. Reads are identical either way.
 
+mod acting;
 mod db;
 mod media;
 mod query;
@@ -138,6 +139,8 @@ pub struct App {
     conn: Option<Mutex<db::Connection>>,
     /// where uploaded files go (the same folder /uploads serves)
     uploads: String,
+    /// who a write is for, from webx-control's signed token (src/acting.rs); None: the write token alone decides, as before
+    acting: Option<acting::Acting>,
 }
 type Shared = Arc<App>;
 
@@ -192,6 +195,48 @@ async fn api(State(app): State<Shared>, Path(rest): Path<String>, RawQuery(raw):
     }
 }
 
+/// What the person a write is for may do there (src/acting.rs): None when it may go ahead, else the refusal.
+#[allow(clippy::too_many_arguments)]
+fn police(app: &App, a: &acting::Acting, conn: &Mutex<db::Connection>, c: &acting::Claims, now: i64, method: &Method, tenant: &str, parts: &[&str]) -> Option<Response> {
+    use acting::Access;
+    let deny = |m: String| Some(error(StatusCode::FORBIDDEN, "ForbiddenError", &m));
+    let role = c.role.clone().unwrap_or_else(|| "none".into());
+    let media = parts.first() == Some(&"_media");
+    let (action, kind, id): (&str, String, Option<&str>) = match (method.as_str(), parts) {
+        ("GET", _) => ("read", String::new(), None),
+        ("POST", ["_media"]) => ("upload", "_media".into(), None),
+        ("PUT", ["_media", id]) => ("update", "_media".into(), Some(*id)),
+        ("DELETE", ["_media", id]) => ("delete", "_media".into(), Some(*id)),
+        ("POST", [p]) => ("create", p.to_string(), None),
+        ("PUT", [p, id]) => ("update", p.to_string(), Some(*id)),
+        ("DELETE", [p, id]) => ("delete", p.to_string(), Some(*id)),
+        ("POST", [p, id, "publish" | "unpublish"]) => ("publish", p.to_string(), Some(*id)),
+        _ => return None, // no such route: the router answers it
+    };
+    match acting::access(c, action) {
+        Access::None => return deny(format!("Your role ({role}) does not permit this in this workspace.")),
+        Access::Own => {
+            let owner = id.and_then(|i| store::owner_of(&conn.lock().unwrap(), &kind, tenant, i));
+            if owner.as_deref() != Some(c.uid.as_str()) {
+                return deny(format!("Your role ({role}) changes only what was made for you."));
+            }
+        }
+        Access::All => {}
+    }
+    // a custom role takes away per content type (by uid); media are not covered by custom roles
+    if !media && action != "read" && c.custom_role.is_some() {
+        let uid = app.eng.read().unwrap().types().get("data").and_then(|d| d.as_array()).and_then(|types| {
+            types.iter().find(|t| t.get("pluralName").and_then(|v| v.as_str()) == Some(kind.as_str())).and_then(|t| t.get("uid")).and_then(|v| v.as_str()).map(str::to_string)
+        });
+        match a.custom_role(c, uid.as_deref().unwrap_or(""), now) {
+            Err(m) => return Some(error(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailableError", &m)),
+            Ok(Some(perm)) if !acting::custom_allows(&perm, action) => return deny("This custom role does not permit this action on this content type.".into()),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn werr(e: write::WErr) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap();
     (status, Json(json!({"data": null, "error": {"status": e.status, "name": e.name, "message": e.message, "details": e.details}}))).into_response()
@@ -208,7 +253,23 @@ async fn write_api(State(app): State<Shared>, method: Method, headers: HeaderMap
     };
     let q: std::collections::HashMap<&str, &str> = raw.as_deref().unwrap_or("").split('&').filter_map(|p| p.split_once('=')).collect();
     let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-    if parts[0] == "_media" { return media_api(&app, conn, &method, &tenant, &parts[1..], &q, &headers, &body); }
+    // R3/C4: with webx-control's link set, a write is believed only for someone, on its signed token for this token's tenant, and held
+    // to that person's role (src/acting.rs); the write token alone is refused
+    let who = match &app.acting {
+        None => None,
+        Some(a) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            match a.check(headers.get("x-webx-acting").and_then(|v| v.to_str().ok()), &tenant, now) {
+                Ok(c) => Some((c, now)),
+                Err(m) => return error(StatusCode::FORBIDDEN, "ForbiddenError", &m),
+            }
+        }
+    };
+    if let (Some(a), Some((c, now))) = (&app.acting, &who) {
+        if let Some(refusal) = police(&app, a, conn, c, *now, &method, &tenant, &parts) { return refusal; }
+    }
+    let owner = who.as_ref().map(|(c, _)| c.uid.clone());
+    if parts[0] == "_media" { return media_api(&app, conn, &method, &tenant, &parts[1..], &q, &headers, &body, owner.as_deref()); }
     // what is not a plain parameter (filters[...], sort) goes through the read API's query parser
     let rest_query = raw.as_deref().unwrap_or("").split('&').filter(|p| !["page=", "pageSize=", "status=", "_q=", "locale="].iter().any(|k| p.starts_with(k))).collect::<Vec<_>>().join("&");
     let parsed = match query::parse(&rest_query) { Ok(p) => p, Err(m) => return error(StatusCode::BAD_REQUEST, "ValidationError", &format!("webx-read-engine: {m}")) };
@@ -242,12 +303,18 @@ async fn write_api(State(app): State<Shared>, method: Method, headers: HeaderMap
         };
         if let Err(m) = r { return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", &m); }
     }
+    // an entry made for someone is theirs (src/acting.rs), for an author's "own"
+    if let (Some(o), "POST", [p]) = (owner.as_deref(), method.as_str(), parts.as_slice()) {
+        if let Some(id) = out.get("data").and_then(|d| d.get("documentId")).and_then(|v| v.as_str()) {
+            if let Err(m) = store::set_owner(&c, p, &tenant, id, o) { return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", &m); }
+        }
+    }
     Json(out).into_response()
 }
 
 /// R4, /write/_media: upload (raw body, ?name=), library list, edit, delete. Tenant-scoped.
 #[allow(clippy::too_many_arguments)]
-fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &str, rest: &[&str], q: &std::collections::HashMap<&str, &str>, headers: &HeaderMap, body: &Bytes) -> Response {
+fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &str, rest: &[&str], q: &std::collections::HashMap<&str, &str>, headers: &HeaderMap, body: &Bytes, owner: Option<&str>) -> Response {
     let c = conn.lock().unwrap();
     let fail = |m: String| error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", &m);
     let dir = std::path::Path::new(&app.uploads).join(media::safe(tenant));
@@ -260,7 +327,13 @@ fn media_api(app: &App, conn: &Mutex<db::Connection>, method: &Method, tenant: &
             let file = format!("{}-{}", write::random_hex(6), media::safe(&name));
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&file), body)) { return fail(format!("cannot save the file: {e}")); }
             match media::insert(&c, tenant, &write::random_hex(12), &name, &mime, &file, body.len() as i64, media::dimensions(&body), &write::now_iso()) {
-                Ok(a) => Json(json!({"data": media::to_json(tenant, &a), "meta": {}})).into_response(),
+                Ok(a) => {
+                    // made for someone (src/acting.rs): theirs, for an author's "own"
+                    if let Some(o) = owner {
+                        if let Err(m) = store::set_owner(&c, "_media", tenant, &a.document_id, o) { return fail(m); }
+                    }
+                    Json(json!({"data": media::to_json(tenant, &a), "meta": {}})).into_response()
+                }
                 Err(m) => { let _ = std::fs::remove_file(dir.join(&file)); fail(m) }
             }
         }
@@ -301,6 +374,26 @@ fn token_command() {
     let token = write::random_hex(32);
     store::add_token(&conn, &write::sha256_hex(&token), &tenant, &arg("label", ""), &write::now_iso()).unwrap_or_else(|e| panic!("{e}"));
     println!("{token}");
+}
+
+/// webx-control's link for checking who a write is for (src/acting.rs), when WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN are set.
+fn acting_from_env() -> Option<acting::Acting> {
+    let a = acting::config_from_env().map(acting::Acting::new);
+    eprintln!("[webx-read-engine] who a write is for: {}", if a.is_some() { "webx-control's signed token (X-WebX-Acting) required" } else { "the write token alone (set WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN to check it)" });
+    a
+}
+
+/// `webx-read-engine revoke --db <path> --tenant <key> [--label <text>]`: the tenant's write tokens stop working at once (C4 step
+/// 10): all of them, or those made with that label. A rotation makes a new token (`token`), keeps it in webx-control
+/// (webx-control/tools/engine-credentials.mjs rust), then revokes the old label.
+fn revoke_command() {
+    let db = database(&arg("db", "snapshot/engine.db"));
+    let tenant = arg("tenant", "");
+    if tenant.is_empty() { panic!("--tenant <key> is required"); }
+    let label = arg("label", "");
+    let conn = store::open_rw(&db).unwrap_or_else(|e| panic!("{e}"));
+    let n = store::revoke_tokens(&conn, &tenant, if label.is_empty() { None } else { Some(&label) }).unwrap_or_else(|e| panic!("{e}"));
+    println!("revoked {n} token(s) of {tenant}");
 }
 
 /// The database `--db` names: a SQLite file, or, when WEBX_ENGINE_DATABASE_URL is set, that Postgres address (decision D3,
@@ -353,6 +446,7 @@ async fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("import") => { import_command(); return; }
         Some("token") => { token_command(); return; }
+        Some("revoke") => { revoke_command(); return; }
         Some("copy-db") => { copy_command(); return; }
         _ => {}
     }
@@ -386,7 +480,7 @@ async fn main() {
         .route("/write/*rest", any(write_api).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
         .nest_service("/uploads", ServeDir::new(&uploads))
         .fallback(|| async { not_found() })
-        .with_state(Arc::new(App { eng: RwLock::new(eng), conn, uploads: uploads.clone() }));
+        .with_state(Arc::new(App { eng: RwLock::new(eng), conn, uploads: uploads.clone(), acting: acting_from_env() }));
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap_or_else(|e| panic!("bind :{port}: {e}"));
     eprintln!("[webx-read-engine] http://localhost:{port} ({}; uploads from {uploads})", if writable { "writable: /write needs a token" } else { "read-only" });

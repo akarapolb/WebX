@@ -2729,7 +2729,7 @@ export interface ApiTenantTenant extends Struct.CollectionTypeSchema {
       Schema.Attribute.Private;
     customRoleAssignments: Schema.Attribute.JSON;
     domains: Schema.Attribute.JSON;
-    engine: Schema.Attribute.Enumeration<['strapi', 'wordpress']> &
+    engine: Schema.Attribute.Enumeration<['strapi', 'wordpress', 'rust']> &
       Schema.Attribute.DefaultTo<'strapi'>;
     features: Schema.Attribute.JSON;
     footerColumns: Schema.Attribute.JSON;

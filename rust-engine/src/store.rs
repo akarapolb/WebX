@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 pub const SCHEMA: &str = "webx_engine";
 
 /// Every table the engine keeps: what `import` replaces.
-const TABLES: &str = "meta, schema_items, special, entries, drafts, tokens, media";
+const TABLES: &str = "meta, schema_items, special, entries, drafts, tokens, media, owners";
 
 /// 1 = reads only (R2); 2 adds drafts and write tokens (R3). `open_rw` upgrades 1 to 2.
 const VERSION: i64 = 2;
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS drafts(
   PRIMARY KEY(type, tenant, locale, document_id)
 );
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS owners(kind TEXT NOT NULL, tenant TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(kind, tenant, id));
 ";
 
 const DDL: &str = "
@@ -266,6 +267,30 @@ pub fn token_tenants(conn: &Connection) -> Vec<String> {
     st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
 }
 
+/// Who an entry (`kind` its plural) or a file (`kind` "_media") was made for: their webx-control id (src/acting.rs), recorded as it
+/// was made, for an author's "own".
+pub fn set_owner(conn: &Connection, kind: &str, tenant: &str, id: &str, owner: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO owners(kind, tenant, id, owner) VALUES (?1,?2,?3,?4) ON CONFLICT(kind, tenant, id) DO UPDATE SET owner=?4",
+        params![kind, tenant, id, owner],
+    )
+    .map(|_| ())
+    .map_err(e)
+}
+
+pub fn owner_of(conn: &Connection, kind: &str, tenant: &str, id: &str) -> Option<String> {
+    conn.query_row("SELECT owner FROM owners WHERE kind=?1 AND tenant=?2 AND id=?3", params![kind, tenant, id], |r| r.get(0)).ok()
+}
+
+/// Revokes a tenant's write tokens (C4 step 10): every one of them, or only those with `label`. Returns how many there were.
+pub fn revoke_tokens(conn: &Connection, tenant: &str, label: Option<&str>) -> Result<usize, String> {
+    match label {
+        Some(l) => conn.execute("DELETE FROM tokens WHERE tenant=?1 AND label=?2", params![tenant, l]),
+        None => conn.execute("DELETE FROM tokens WHERE tenant=?1", params![tenant]),
+    }
+    .map_err(e)
+}
+
 /// Tenant a token (by hash) may write to.
 pub fn token_tenant(conn: &Connection, hash: &str) -> Option<String> {
     conn.query_row("SELECT tenant FROM tokens WHERE hash=?1", params![hash], |r| r.get(0)).ok()
@@ -325,6 +350,21 @@ mod tests {
         let back = read_doc(&conn).unwrap();
         let slugs: Vec<&str> = back["data"]["pages"]["hub"]["th"].as_array().unwrap().iter().map(|r| r["slug"].as_str().unwrap()).collect();
         assert_eq!(slugs, ["home", "about"]);
+    }
+
+    #[test]
+    fn a_tenant_s_tokens_are_revoked_all_or_by_label() {
+        let conn = crate::db::test_db();
+        conn.execute_batch(DDL2).unwrap();
+        add_token(&conn, "h1", "dga", "studio", "t").unwrap();
+        add_token(&conn, "h2", "dga", "old", "t").unwrap();
+        add_token(&conn, "h3", "pea", "studio", "t").unwrap();
+        assert_eq!(revoke_tokens(&conn, "dga", Some("old")).unwrap(), 1);
+        assert_eq!(token_tenant(&conn, "h2"), None, "a revoked token writes nothing");
+        assert_eq!(token_tenant(&conn, "h1").as_deref(), Some("dga"), "another label of the tenant still works");
+        assert_eq!(revoke_tokens(&conn, "dga", None).unwrap(), 1);
+        assert_eq!(token_tenant(&conn, "h1"), None);
+        assert_eq!(token_tenant(&conn, "h3").as_deref(), Some("pea"), "another tenant's is untouched");
     }
 
     #[test]

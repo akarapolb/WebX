@@ -28,8 +28,13 @@
 //
 // The service accounts are WORDPRESS_SCHEDULER_USERNAME (Studio's scheduler) and the logins in WEBX_SERVICE_ACCOUNTS
 // (comma-separated); logins, not e-mails, since a person can change their own e-mail. Another account's X-WebX-Acting is ignored:
-// it acts as itself, as before. A service account's call without a token is the scheduler's own (bookkeeping, releases, new
-// workspaces' terms): unscoped, as before, until per-workspace credentials (step 10).
+// it acts as itself, as before. A shared service account's call without a token is the scheduler's own (bookkeeping, releases, new
+// workspaces' terms): unscoped, as before.
+//
+// C4 step 10: each workspace has a service account of its own, the user `svc-<key>` (an editor), whose application password
+// webx-control keeps (webx-control/src/credentials.rs) and Studio calls with for someone in that workspace. It is believed for its
+// own workspace only, and refused without a token: a workspace's credential that leaks gives nothing on its own, never another
+// workspace.
 //
 // Switched on by WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN in the container. With either unset a token is refused and nothing
 // else changes; Studio sends one only when its operator says WordPress checks them (WEBX_WORDPRESS_CHECKS_ACTING=1).
@@ -160,9 +165,17 @@ function webx_id_service_logins(): array
     return array_values(array_filter(array_map(fn ($n) => strtolower(trim($n)), $names), fn ($n) => $n !== ''));
 }
 
+/** The workspace whose own service account `user` is (the login `svc-<key>`, C4 step 10), or null for any other account. */
+function webx_id_workspace_of($user): ?string
+{
+    if (!($user instanceof WP_User) || !$user->exists()) return null;
+    return preg_match('/^svc-([a-z0-9-]{2,32})\z/', strtolower($user->user_login), $m) ? $m[1] : null;
+}
+
 function webx_id_is_service_account($user): bool
 {
-    return $user instanceof WP_User && $user->exists() && in_array(strtolower($user->user_login), webx_id_service_logins(), true);
+    if (!($user instanceof WP_User) || !$user->exists()) return false;
+    return in_array(strtolower($user->user_login), webx_id_service_logins(), true) || webx_id_workspace_of($user) !== null;
 }
 
 /** Who the current request acts for: null when nobody (no X-WebX-Acting, or a call from an account that is not a service account,
@@ -173,10 +186,15 @@ function webx_id_acting()
 {
     static $memo = [];
     $header = isset($_SERVER['HTTP_X_WEBX_ACTING']) ? trim((string) $_SERVER['HTTP_X_WEBX_ACTING']) : '';
-    if ($header === '') return null;
-    if (!webx_id_is_service_account(wp_get_current_user())) return null;
-    if (array_key_exists($header, $memo)) return $memo[$header];
+    $user = wp_get_current_user();
     $deny = fn (string $why, int $status = 403) => new WP_Error('webx_forbidden', $why, ['status' => $status]);
+    // a workspace's own service account acts only for someone in it (C4 step 10): on its own it may do nothing
+    $own = webx_id_workspace_of($user);
+    if ($header === '') {
+        return $own !== null ? $deny("A workspace's service account acts only for someone, on webx-control's token (X-WebX-Acting).") : null;
+    }
+    if (!webx_id_is_service_account($user)) return null;
+    if (array_key_exists($header, $memo)) return $memo[$header];
     if (!webx_id_config()) {
         return $memo[$header] = $deny('This WordPress does not check acting tokens: set WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN.');
     }
@@ -186,6 +204,7 @@ function webx_id_acting()
     $v = webx_id_verify($header, time(), 'webx_id_key');
     if (!$v['ok']) return $memo[$header] = $deny('The acting token is not good: ' . $v['why'] . '.');
     $a = $v['claims'];
+    if ($own !== null && $own !== $a['tenantKey']) return $memo[$header] = $deny('This service account acts only in its own workspace.');
     $term = get_term_by('slug', $a['tenantKey'], 'wtenant');
     if (!$term || is_wp_error($term)) return $memo[$header] = $deny('The token names a workspace this WordPress does not have.');
     $a['termId'] = (int) $term->term_id;

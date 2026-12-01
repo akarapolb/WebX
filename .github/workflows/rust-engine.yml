@@ -221,6 +221,11 @@ jobs:
       - name: Conformance suite against the Rust engine
         working-directory: rust-engine
         run: node tools/conformance.mjs
+      # R3 and C4: the engine believes a write only for someone, on webx-control's signed token for its write token's tenant, and
+      # holds it to their role and custom role (src/acting.rs); a revoked write token stops at once (C4 step 10)
+      - name: Who a write is for, from webx-control's signed token
+        working-directory: rust-engine
+        run: node tools/acting-test.mjs
       - name: Build reading tenants from webx-control
         run: node webx-control/tools/build-test.mjs --no-check-export
       # R5: a tenant whose content is only ever written through the Rust engine's

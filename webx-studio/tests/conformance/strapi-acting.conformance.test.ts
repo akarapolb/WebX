@@ -22,6 +22,9 @@ const PEA_EDITOR = env("CONFORMANCE_OTHER_EMAIL") || "pea-editor@pea.local";
 const configured = Boolean(URL_ && PORT && ENGINE_TOKEN && SCHEDULER_PASSWORD);
 
 const MODES: Record<string, string> = { dga: "both", pea: "legacy" };
+const ADMIN = "conformance-control-admin";
+/** What the operator's tool kept in the stand-in webx-control, by "<workspace>:<engine>" (C4 step 10). */
+const credentials: Record<string, { kind: string; principal: string; secret: string }> = {};
 const { privateKey: KEY, publicKey: PUB } = crypto.generateKeyPairSync("ed25519");
 const JWK = PUB.export({ format: "jwk" }) as { x: string };
 const KID = Buffer.from(JWK.x, "base64url").subarray(0, 8).toString("base64url");
@@ -74,6 +77,19 @@ describe("Strapi believes who is acting only from webx-control's signed token (C
     control = http.createServer((req, res) => {
       const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       if (req.url === "/.well-known/jwks.json") return send(200, { keys: [{ kty: "OKP", crv: "Ed25519", alg: "EdDSA", use: "sig", kid: KID, x: JWK.x }] });
+      // C4 step 10: the operator's tool keeps a workspace's own engine credential here (webx-control/tools/engine-credentials.mjs)
+      const kept = /^\/admin\/engines\/([a-z0-9-]+)\/credential$/.exec(req.url || "");
+      if (kept && req.method === "PUT") {
+        if (req.headers.authorization !== `Bearer ${ADMIN}`) return send(401, { error: "the admin token" });
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          const body = JSON.parse(raw || "{}");
+          credentials[`${kept[1]}:${body.kind}`] = body;
+          send(200, { data: [] });
+        });
+        return;
+      }
       const m = /^\/engine\/tenants\/([a-z0-9-]+)\/sign-in$/.exec(req.url || "");
       if (m) {
         if (req.headers.authorization !== `Bearer ${ENGINE_TOKEN}`) return send(401, { error: "the engine credential" });
@@ -88,6 +104,11 @@ describe("Strapi believes who is acting only from webx-control's signed token (C
 
   after(async () => {
     for (const id of made.filter(Boolean)) await cm("DELETE", `api::faq.faq/${id}?locale=th`, {}).catch(() => {});
+    // the workspace's service account the step 10 case made
+    const svc = await fetch(`${URL_}/admin/users?pageSize=20&_q=svc-dga`, { headers: { Authorization: `Bearer ${scheduler}` } }).then((r) => r.json()).catch(() => null);
+    for (const u of (svc as any)?.data?.results ?? []) {
+      if (String(u.email).startsWith("svc-dga@")) await fetch(`${URL_}/admin/users/${u.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${scheduler}` } }).catch(() => {});
+    }
     if (customRoleId) await cm("DELETE", `api::custom-role.custom-role/${customRoleId}`, {}).catch(() => {});
     await new Promise<void>((ok) => control?.close(() => ok()));
   });
@@ -152,6 +173,40 @@ describe("Strapi believes who is acting only from webx-control's signed token (C
     const pea = await list({ "X-WebX-Acting-Email": PEA_EDITOR, "X-WebX-Acting-Tenant": "pea" });
     assert.equal(pea.status, 200, "pea: its roster, as before step 8");
     assert.ok(!questions(pea).includes(`${prefix} editor`));
+  });
+
+  it("a workspace's own service account (C4 step 10): for its own workspace only, only with a token, rotated with no downtime", async () => {
+    const env = {
+      WEBX_CONTROL_URL: `http://127.0.0.1:${PORT}`, WEBX_CONTROL_ADMIN_TOKEN: ADMIN,
+      STRAPI_URL: URL_, STRAPI_OPERATOR_EMAIL: SCHEDULER, STRAPI_OPERATOR_PASSWORD: SCHEDULER_PASSWORD,
+    };
+    const tool: any = await import("../../../webx-control/tools/engine-credentials.mjs");
+    const quiet = () => {};
+    await tool.provision({ tenant: "dga", engine: "strapi", env, log: quiet });
+    const first = { ...credentials["dga:strapi"] };
+    assert.equal(first.principal, "svc-dga@svc.webx.internal", "the operator's tool kept dga's account in webx-control");
+    const svc = await login(first.principal, first.secret);
+    // with its own workspace's token it works for the person the token names
+    const r = await cm("POST", `api::faq.faq?locale=th`, acting(token()), { question: `${prefix} through dga's own account`, answer: "a", order: 1, locale: "th" }, svc);
+    assert.ok(r.status === 200 || r.status === 201, JSON.stringify(r.json));
+    made.push(r.json?.data?.documentId);
+    assert.ok(questions(await list(acting(token()), svc)).includes(`${prefix} through dga's own account`));
+    // workspace A's credential with workspace B's token: refused (the leak test)
+    assert.equal((await list(acting(token({ tid: "pea", sub: PEA_EDITOR })), svc)).status, 403, "another workspace's token");
+    assert.equal((await cm("POST", `api::faq.faq?locale=th`, acting(token({ tid: "pea", sub: PEA_EDITOR })), { question: `${prefix} into pea`, answer: "a", order: 1, locale: "th" }, svc)).status, 403);
+    // on its own, nothing; nor with the old headers, which are not for it
+    assert.equal((await list({}, svc)).status, 403, "a credential alone");
+    assert.equal((await list({ "X-WebX-Acting-Email": DGA_EDITOR, "X-WebX-Acting-Tenant": "dga" }, svc)).status, 403, "the old headers");
+    // the workspaces' records are the shared account's bookkeeping, not its
+    assert.equal((await cm("GET", "api::tenant.tenant?page=1&pageSize=10", acting(token()), undefined, svc)).status, 403, "the workspaces' records");
+    // rotated: webx-control has the new password, the session Studio already holds keeps working, the old password is gone
+    await tool.rotate({ tenant: "dga", engine: "strapi", env, log: quiet });
+    const second = credentials["dga:strapi"];
+    assert.notEqual(second.secret, first.secret);
+    await login(second.principal, second.secret);
+    assert.equal((await list(acting(token()), svc)).status, 200, "no downtime");
+    const old = await fetch(`${URL_}/admin/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: first.principal, password: first.secret }) });
+    assert.equal(old.ok, false, "the old password no longer signs in");
   });
 
   it("from an account that is not a service account, the acting headers are ignored: its own session scopes it", async (t) => {

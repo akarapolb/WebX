@@ -380,6 +380,35 @@ try {
   await down();
   await up([], { WEBX_CONTROL_SIGNING_KEY: KEY_B, WEBX_CONTROL_SECRET_KEY: seed() });
   check("under another key it does not open: 503, not a wrong secret", (await call("GET", "/internal/tenants/nsm/identity", AUTH)).status === 503);
+
+  // ---- C4 step 10: a workspace's own engine credential, kept sealed; read by Studio with the broker credential, audited and limited
+  const cred = { kind: "strapi", principal: "svc-dga@svc.webx.internal", secret: "svc-dga-secret-1" };
+  const kept = await call("PUT", "/admin/engines/dga/credential", ADMIN, cred);
+  const shown = await call("GET", "/admin/engines/dga/credential", ADMIN);
+  check("an operator keeps a workspace's own engine credential (201), and its secret is never shown back",
+    kept.status === 201 && shown.status === 200 && shown.json.data.length === 1 && !JSON.stringify(shown.json).includes("svc-dga-secret"), JSON.stringify(kept.json));
+  check("only the workspace's own service account is kept",
+    (await call("PUT", "/admin/engines/dga/credential", ADMIN, { ...cred, principal: "scheduler@webx.local" })).status === 400 &&
+    (await call("PUT", "/admin/engines/dga/credential", ADMIN, { ...cred, principal: "svc-pea@svc.webx.internal" })).status === 400 &&
+    (await call("PUT", "/admin/engines/dga/credential", SERVICE, cred)).status === 401);
+  const credGot = await call("GET", "/internal/engines/dga/credential/strapi", AUTH);
+  check("Studio reads it with the broker credential", credGot.status === 200 && credGot.json.data.secret === "svc-dga-secret-1" && credGot.json.data.principal === cred.principal, JSON.stringify(credGot.json));
+  check("not with the service token, the engine token or nothing",
+    (await call("GET", "/internal/engines/dga/credential/strapi", SERVICE)).status === 401 &&
+    (await call("GET", "/internal/engines/dga/credential/strapi", ENGINE)).status === 401 &&
+    (await call("GET", "/internal/engines/dga/credential/strapi")).status === 401);
+  check("a workspace with none: 404, and Studio keeps the shared account there", (await call("GET", "/internal/engines/pea/credential/strapi", AUTH)).status === 404);
+  const rotated = await call("PUT", "/admin/engines/dga/credential", ADMIN, { ...cred, secret: "svc-dga-secret-2" });
+  check("rotating replaces the secret (200)", rotated.status === 200 && (await call("GET", "/internal/engines/dga/credential/strapi", AUTH)).json.data.secret === "svc-dga-secret-2");
+  const credRows = await audit("contentType:eq:webx::engine-credential");
+  check("every set, read and rotation is a row in the audit table, never with the secret",
+    credRows.filter((r) => r.action === "engine_credential_read").length >= 2 && credRows.some((r) => r.action === "engine_credential_set") &&
+    credRows.some((r) => r.action === "engine_credential_rotated") && !JSON.stringify(credRows).includes("svc-dga-secret"), JSON.stringify(credRows).slice(0, 300));
+  let limited = 0;
+  for (let i = 0; i < 70; i++) if ((await call("GET", "/internal/engines/dga/credential/strapi", AUTH)).status === 429) limited++;
+  check("reads are limited per workspace and engine (60 a minute)", limited > 0 && (await call("GET", "/internal/engines/dga/credential/wordpress", AUTH)).status === 404);
+  check("taking it away: Studio goes back to the shared account there",
+    (await call("DELETE", "/admin/engines/dga/credential/strapi", ADMIN)).status === 200 && (await call("GET", "/admin/engines/dga/credential", ADMIN)).json.data.length === 0);
 } catch (e) {
   console.error(e);
   failures++;

@@ -442,6 +442,17 @@ export function createBroker(cfg: IdentityConfig, fetchImpl: typeof fetch = fetc
     async engineToken(body: Record<string, string>): Promise<{ token: string; expiresAt: number }> {
       return (await call("POST", "/internal/engine-token", body, 5000)).data;
     },
+    /** A workspace's own engine credential (C4 step 10, webx-control/src/credentials.rs): its service account's name and secret, or
+     * null when webx-control keeps none for it (the shared account then serves, as before: the rollback). */
+    async engineCredential(tenantKey: string, kind: "strapi" | "wordpress" | "rust"): Promise<{ principal: string; secret: string } | null> {
+      try {
+        const { data } = await call("GET", `/internal/engines/${encodeURIComponent(tenantKey)}/credential/${kind}`, undefined, 5000);
+        return typeof data?.principal === "string" && typeof data?.secret === "string" ? { principal: data.principal, secret: data.secret } : null;
+      } catch (e) {
+        if (e instanceof BrokerError && e.status === 404) return null;
+        throw e;
+      }
+    },
     /** The person's own second factor (step 4's /api/auth/mfa), with their own access token rather than the broker credential. */
     async mfa(accessToken: string, what: "status" | "start" | "confirm" | "disable", body?: { code?: string }): Promise<any> {
       return (await call(what === "status" ? "GET" : "POST", `/api/auth/mfa/${what}`, what === "status" ? undefined : body ?? {}, 8000, { as: accessToken })).data;

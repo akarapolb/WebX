@@ -15,15 +15,29 @@ export function wordpressChecksActing(): boolean {
   return process.env.WEBX_WORDPRESS_CHECKS_ACTING === "1";
 }
 
+/** The Rust engine's write API (track R3), where Studio reaches it: WEBX_RUST_URL, e.g. http://localhost:1338. */
+export function rustUrl(): string {
+  return (process.env.WEBX_RUST_URL || "").trim().replace(/\/$/, "");
+}
+
+/** The Rust engine checks webx-control's acting token itself (rust-engine/src/acting.rs, with WEBX_CONTROL_URL and
+ * WEBX_CONTROL_ENGINE_TOKEN on it): said by the operator, WEBX_RUST_CHECKS_ACTING=1, with WEBX_RUST_URL set. A Rust workspace has no
+ * sign-in of its own, so it is reachable only this way, on the workspace's own write token from webx-control (C4 step 10). */
+export function rustChecksActing(): boolean {
+  return process.env.WEBX_RUST_CHECKS_ACTING === "1" && rustUrl() !== "";
+}
+
 /** Whether a workspace on `engine` can be opened by a person signed in through webx-control. */
 export function engineActsForControl(engine: string | null | undefined): boolean {
   if (engine === "strapi") return true;
   if (engine === "wordpress") return wordpressChecksActing();
+  if (engine === "rust") return rustChecksActing();
   return false;
 }
 
 /** Whether the workspace's engine applies the person's base role from the token itself (an author's own entries, no publishing, a
  * viewer's reads), so Studio's own write rule for such a session can leave the role to it. */
 export function engineChecksRole(engine: string | null | undefined): boolean {
+  if (engine === "rust") return rustChecksActing();
   return engine === "wordpress" ? wordpressChecksActing() : strapiChecksActing();
 }

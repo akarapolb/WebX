@@ -51,7 +51,9 @@ const TENANTS = [
   { key: "dga", name: "DGA", engine: "strapi", adminEmails: ["ann@dga.local"] },
   { key: "pea", name: "PEA", engine: "strapi", adminEmails: ["bob@pea.local"] },
   { key: "orst", name: "ORST", engine: "wordpress", adminEmails: ["cat@orst.local"] },
+  { key: "nsm", name: "NSM", engine: "rust", adminEmails: [] },
 ];
+const RUST = "http://rust.test";
 const realFetch = globalThis.fetch;
 const jsonRes = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 let extra: ((c: Call) => Response | null) | null = null;
@@ -72,6 +74,10 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     }
     return jsonRes({ data: null, error: { status: 404, details: { reason: "not_found" } } }, 404);
   }
+  if (call.url.startsWith(RUST)) {
+    if (call.url.startsWith(`${RUST}/write/_types`)) return jsonRes({ data: [{ uid: "api::faq.faq", pluralName: "faqs", singularName: "faq", name: "FAQ", kind: "collectionType" }] });
+    return jsonRes({ data: [], meta: { pagination: { page: 1, pageSize: 25, pageCount: 0, total: 0 } } });
+  }
   if (call.url.startsWith(WP)) {
     if (call.url.startsWith(`${WP}/wp/v2/users/me`)) return jsonRes({ id: 1, email: "admin@webx.local", roles: ["administrator"] });
     if (call.url.startsWith(`${WP}/wp/v2/wtenant`)) return jsonRes([{ id: 7, slug: "orst" }, { id: 8, slug: "royalsociety" }]);
@@ -90,6 +96,7 @@ type Lib = {
   id: typeof import("../lib/identity");
   strapi: typeof import("../lib/strapi");
   auth: typeof import("../lib/engineAuth");
+  wc: typeof import("../lib/workspaceCredentials");
   cms: typeof import("../lib/cms/strapi");
   gov: typeof import("../lib/cms/governance");
   checks: typeof import("../lib/startupChecks");
@@ -125,6 +132,7 @@ before(async () => {
     id: await import("../lib/identity"),
     strapi: await import("../lib/strapi"),
     auth: await import("../lib/engineAuth"),
+    wc: await import("../lib/workspaceCredentials"),
     cms: await import("../lib/cms/strapi"),
     gov: await import("../lib/cms/governance"),
     checks: await import("../lib/startupChecks"),
@@ -763,6 +771,86 @@ describe("the step 6 review: what a session made by webx-control may reach", () 
     } finally {
       delete process.env.WEBX_WORDPRESS_CHECKS_ACTING;
       extra = null;
+    }
+  });
+
+  // ---- R3: a Rust workspace, reached only through webx-control, on its own write token and the person's token
+  it("a Rust workspace is opened only where the operator says the engine checks the token, on its own write token with the token", async () => {
+    live("S72", { tenantKey: "nsm", workspaces: [{ key: "nsm", role: "editor" }] });
+    await inRequest(cookie(mint(claims({ sid: "S72", tid: "nsm" }))), async () => {
+      await assert.rejects(lib.gov.governed.list("api::faq.faq"), (e: any) => e.status === 409, "not before the switch");
+    });
+    process.env.WEBX_RUST_CHECKS_ACTING = "1";
+    process.env.WEBX_RUST_URL = RUST;
+    let credential: Response = jsonRes({ data: { tenantKey: "nsm", kind: "rust", principal: "studio", secret: "nsm-write-token" } });
+    extra = (c) => {
+      if (c.url === `${CONTROL}/internal/engines/nsm/credential/rust`) return credential.clone();
+      if (c.url === `${CONTROL}/internal/engine-token`) return jsonRes({ data: { token: "acting-for-nsm", expiresAt: now() + 60 } });
+      return null;
+    };
+    try {
+      lib.wc.forgetWorkspaceCredential("nsm", "rust");
+      await inRequest(cookie(mint(claims({ sid: "S72", tid: "nsm" }))), async () => {
+        await lib.gov.governed.list("api::faq.faq");
+        const sent = calls.find((c) => c.url.startsWith(`${RUST}/write/faqs`));
+        assert.ok(sent, "the list reached the Rust engine");
+        assert.equal(sent!.headers.Authorization, "Bearer nsm-write-token", "on the workspace's own write token");
+        assert.equal(sent!.headers["X-WebX-Acting"], "acting-for-nsm", "for the person");
+        assert.ok(!/tenant/.test(decodeURIComponent(sent!.url)), "the engine scopes by its token: no tenant filter is sent");
+      });
+      // no write token of its own in webx-control: nothing at all (a Rust workspace has no shared account)
+      credential = jsonRes({ data: null, error: { status: 404, details: { reason: "not_found" } } }, 404);
+      lib.wc.forgetWorkspaceCredential("nsm", "rust");
+      live("S73", { tenantKey: "nsm", workspaces: [{ key: "nsm", role: "editor" }] });
+      await inRequest(cookie(mint(claims({ sid: "S73", tid: "nsm" }))), async () => {
+        await assert.rejects(lib.gov.governed.list("api::faq.faq"), (e: any) => e.status === 401);
+      });
+    } finally {
+      delete process.env.WEBX_RUST_CHECKS_ACTING;
+      delete process.env.WEBX_RUST_URL;
+      extra = null;
+      lib.wc.forgetWorkspaceCredential("nsm", "rust");
+    }
+  });
+
+  // ---- C4 step 10: a workspace's own service account, from webx-control
+  it("a workspace with a service account of its own is called on that account, with the token; none at all without one", async () => {
+    let credential: Response | null = jsonRes({ data: { tenantKey: "dga", kind: "strapi", principal: "svc-dga@svc.webx.internal", secret: "svc-secret" } });
+    let token: Response | null = null;
+    extra = (c) => {
+      if (c.url === `${CONTROL}/internal/engines/dga/credential/strapi`) {
+        assert.equal(c.headers.Authorization, `Bearer ${BROKER}`, "with the broker credential");
+        return credential!.clone();
+      }
+      if (c.url === `${CONTROL}/internal/engine-token`) return (token ?? jsonRes({ data: { token: "acting-for-dga", expiresAt: now() + 60 } })).clone();
+      if (c.url === `${STRAPI}/admin/login` && JSON.parse(c.body || "{}").email === "svc-dga@svc.webx.internal") {
+        assert.equal(JSON.parse(c.body || "{}").password, "svc-secret");
+        return jsonRes({ data: { token: "svc-dga-token", user: { email: "svc-dga@svc.webx.internal" } } });
+      }
+      return null;
+    };
+    const ask = async (sid: string) => {
+      lib.wc.forgetWorkspaceCredential("dga", "strapi");
+      live(sid);
+      return inRequest(cookie(mint(claims({ sid }))), () => lib.auth.engineAuth());
+    };
+    try {
+      const own = await ask("S68");
+      assert.equal(own?.credential, "svc-dga-token", "the workspace's own account");
+      assert.equal(own?.acting?.token, "acting-for-dga");
+      // the engines refuse it without a token: no call at all then, never the shared account instead
+      token = jsonRes({ error: "down" }, 503);
+      assert.equal(await ask("S69"), null);
+      token = null;
+      // webx-control cannot be asked for it: refused too
+      credential = jsonRes({ error: "broken" }, 500);
+      assert.equal(await ask("S70"), null);
+      // a workspace with none keeps the shared account (the rollback)
+      credential = jsonRes({ data: null, error: { status: 404, details: { reason: "not_found" } } }, 404);
+      assert.equal((await ask("S71"))?.credential, "scheduler-token");
+    } finally {
+      extra = null;
+      lib.wc.forgetWorkspaceCredential("dga", "strapi");
     }
   });
 

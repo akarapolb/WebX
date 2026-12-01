@@ -78,7 +78,19 @@ tenant and every call is scoped to it (another tenant's entries are 404, and
 
 ```sh
 target/release/webx-read-engine token --db snapshot/engine.db --tenant dga --label studio
+target/release/webx-read-engine revoke --db snapshot/engine.db --tenant dga [--label studio]   # stops working at once (C4 step 10)
 ```
+
+**Who a write is for** (`src/acting.rs`, C4 decision D18). With `WEBX_CONTROL_URL` and `WEBX_CONTROL_ENGINE_TOKEN` set (the
+engines' read-only credential, the same value webx-control has), a write token alone does nothing: every `/write` call must also
+carry webx-control's signed 60-second engine token in `X-WebX-Acting`, for the write token's own tenant, and is held to the person
+it names. Admins and editors do everything; an author creates, changes and deletes only what was made for them (the `owners`
+table) and publishes nothing; a viewer reads; a super admin acting in the workspace does everything; an unknown role nothing. A
+custom role (read from webx-control's `GET /engine/tenants/<key>/custom-roles`, kept 15 seconds) only takes away, and one
+webx-control does not have allows nothing. The token is checked as webx-control checks its own (EdDSA, the published key set kept
+five minutes and a day while webx-control is down, `aud` "engine", the times with 30 seconds of leeway). Studio sends it from the
+workspace's own write token, which webx-control keeps (`webx-control/tools/engine-credentials.mjs rust`), with
+`WEBX_RUST_URL` and `WEBX_RUST_CHECKS_ACTING=1` on Studio. `tools/acting-test.mjs` checks all of this on the real binary.
 
 | Call | Meaning |
 |---|---|

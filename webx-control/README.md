@@ -370,8 +370,8 @@ and with the credentials below unset every route behaves as it did before.
 |---|---|---|
 | `WEBX_CONTROL_ADMIN_TOKEN` | operators | `/admin/*` |
 | `WEBX_CONTROL_SERVICE_TOKEN` | Studio, Strapi's dashboards, the workers, the tools | the rest of `/internal/*` (audit, records, forms, jobs, ...) |
-| `WEBX_CONTROL_AUTH_TOKEN` (the broker credential) | Studio only | `/internal/token`, `/internal/sessions...`, `/internal/engine-token`, `/internal/users/<email>/revoke`, `/internal/tenants/<key>/identity`, and (step 7) `/internal/tenants/<key>/settings` and `/members...`, where a change also needs the acting person's own access token |
-| `WEBX_CONTROL_ENGINE_TOKEN` | the engines | `GET /engine/*`, read-only (C4 step 8: Strapi asks `GET /engine/tenants/<key>/sign-in` whether a workspace signs in through control, and then believes who is acting only from control's signed token) |
+| `WEBX_CONTROL_AUTH_TOKEN` (the broker credential) | Studio only | `/internal/token`, `/internal/sessions...`, `/internal/engine-token`, `/internal/users/<email>/revoke`, `/internal/tenants/<key>/identity`, and (step 7) `/internal/tenants/<key>/settings` and `/members...`, where a change also needs the acting person's own access token, and (C4 step 10) `GET /internal/engines/<key>/credential/<kind>`, a workspace's own engine credential (audited, 60 a minute; set with `PUT /admin/engines/<key>/credential` and `tools/engine-credentials.mjs`) |
+| `WEBX_CONTROL_ENGINE_TOKEN` | the engines | `GET /engine/*`, read-only (C4 step 8: Strapi asks `GET /engine/tenants/<key>/sign-in` whether a workspace signs in through control, and then believes who is acting only from control's signed token; step 9: WordPress reads `GET /engine/tenants/<key>/custom-roles` for an acting person's custom role) |
 
 The service token is held in many places and can read personal data, so it must not also be the key that makes anyone's session: once
 `WEBX_CONTROL_AUTH_TOKEN` is set, the service token no longer makes tokens (401), and the broker credential reads no audit rows,

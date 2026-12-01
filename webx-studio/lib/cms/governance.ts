@@ -29,6 +29,8 @@ import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { strapiAdapter } from "./strapi";
 import { wordpressAdapter, ensureWtenantTerm, wordpressFieldNames } from "./wordpress";
+import { createRustAdapter } from "./rust";
+import { engineAuth } from "../engineAuth";
 import { CmsError } from "./types";
 import { controlAuditConfig, createControlAuditAdapter } from "./audit-store";
 import { CONTROL_READ_COLLECTIONS, CONTROL_RECORD_COLLECTIONS, createControlRecordsAdapter, fetchControlFile } from "./records-store";
@@ -67,7 +69,8 @@ import { generateSecret, otpauthUri, verifyTOTP, generateRecoveryCodes, hashReco
 import { beginMfaEnrollment } from "./mfaEnrollment";
 import { keycloakAdminToken, listEnabledKeycloakEmails, realmFromIssuerUrl } from "../keycloakAdmin";
 import { dialectOf } from "../blockDialect";
-import { engineActsForControl, engineChecksRole } from "../controlEngines";
+import { engineActsForControl, engineChecksRole, rustUrl } from "../controlEngines";
+import { workspaceCredential } from "../workspaceCredentials";
 
 // trueOwnerOf()/tenantGuard() below are the dedicated cross-tenant write
 // guard for every SCOPED update/delete/publish reaching Strapi through a
@@ -110,10 +113,33 @@ async function activeAdapter(): Promise<CmsAdapter> {
     if (cs) {
       const engine = await workspaceEngine(cs.tenantKey);
       if (!engineActsForControl(engine)) throw new CmsError("This workspace cannot be opened with this sign-in yet.", 409);
+      if (engine === "rust") return rustAdapter();
       return engine === "wordpress" ? wordpressAdapter : strapiAdapter;
     }
   }
   return (await sessionEngine()) === "wordpress" ? wordpressAdapter : strapiAdapter;
+}
+
+/** A Rust workspace's content (track R3): the engine's write API on the workspace's own write token from webx-control (C4 step 10),
+ * with the person's signed token in X-WebX-Acting, which the engine checks and holds the call to (rust-engine/src/acting.rs). A Rust
+ * workspace has no sign-in of its own: only a person signed in through webx-control reaches it. One adapter per process (it keeps the
+ * engine's type list); the credential is the calling request's. */
+let rustAdapterCache: { url: string; adapter: CmsAdapter } | null = null;
+function rustAdapter(): CmsAdapter {
+  const url = rustUrl();
+  if (rustAdapterCache?.url === url) return rustAdapterCache.adapter;
+  const auth = async () => {
+    const a = await engineAuth("rust");
+    if (!a?.acting?.token) throw new CmsError("Unauthenticated", 401);
+    return a;
+  };
+  const adapter = createRustAdapter({
+    baseUrl: url,
+    token: async () => (await auth()).credential,
+    headers: async () => ({ "X-WebX-Acting": (await auth()).acting!.token! }),
+  });
+  rustAdapterCache = { url, adapter };
+  return adapter;
 }
 
 /** uid namespace tells you the engine unambiguously (api::* vs wp:*),
@@ -401,7 +427,7 @@ type TenantSso = { enabled: boolean; issuerUrl?: string; clientId?: string; clie
 // agent runtime can resolve a caller's block-catalog dialect the same way
 // the Builder itself does (open()'s own tenants.list lookup), instead of a
 // second, divergent fetch.
-type Tenant = { key: string; id: any; documentId?: any; name?: string; brand?: any; engine?: "strapi" | "wordpress"; adminEmails?: string[]; plan?: string; subscriptionStatus?: string; stripeCustomerId?: string; stripeSubscriptionId?: string; stripePriceId?: string; sso?: TenantSso; customRoleAssignments?: Record<string, string>; features?: Record<string, any>; publicTemplate?: string };
+type Tenant = { key: string; id: any; documentId?: any; name?: string; brand?: any; engine?: "strapi" | "wordpress" | "rust"; adminEmails?: string[]; plan?: string; subscriptionStatus?: string; stripeCustomerId?: string; stripeSubscriptionId?: string; stripePriceId?: string; sso?: TenantSso; customRoleAssignments?: Record<string, string>; features?: Record<string, any>; publicTemplate?: string };
 
 // Tenant/field-policy/audit bookkeeping lives in Strapi regardless of which
 // engine THIS session is authenticated against (see the module header), and
@@ -468,9 +494,9 @@ export async function resolveEffectiveTenant(email?: string): Promise<Tenant | n
 }
 
 /** The engine of a workspace in the registry, or null when there is no such workspace. */
-export async function workspaceEngine(key: string): Promise<"strapi" | "wordpress" | null> {
+export async function workspaceEngine(key: string): Promise<"strapi" | "wordpress" | "rust" | null> {
   const t = await resolveTenantByKey(key);
-  return t ? (t.engine === "wordpress" ? "wordpress" : "strapi") : null;
+  return t ? (t.engine === "wordpress" ? "wordpress" : t.engine === "rust" ? "rust" : "strapi") : null;
 }
 
 /** The workspace whose roster lists this e-mail (the engines' own sign-in's rule), whatever session the request has: for the
@@ -2208,7 +2234,8 @@ async function addControlMember(target: Tenant, mode: "both" | "control", input:
   // C4 step 7 review: an engine account that is not already this workspace's (a Super Admin, the scheduler, someone on another
   // workspace's roster) is an operator's to add. Strapi gives an e-mail one workspace, so putting it on this roster moves it here:
   // the scheduler or an operator would be narrowed to this workspace, another workspace's member taken from it
-  const account = await withEngineAdapter(target.engine === "wordpress" ? "wordpress" : "strapi", (a) => a.auth.findUserByEmail(email));
+  // a Rust workspace has no engine accounts (R3): nobody there is anyone else's
+  const account = target.engine === "rust" ? null : await withEngineAdapter(target.engine === "wordpress" ? "wordpress" : "strapi", (a) => a.auth.findUserByEmail(email));
   const onThisRoster = (target.adminEmails || []).some((e) => e.toLowerCase() === email);
   if (account && !already && (account.roles.some(isEngineSuperRole) || !onThisRoster)) {
     throw new CmsError("This person already has an account that is not only this workspace's: an operator adds them.", 409);
@@ -2292,13 +2319,14 @@ export async function assertControlJobLevel(level: AgentLevel): Promise<void> {
 
 const engineAccounts = new Map<string, { at: number; account: AdminUser | null }>();
 async function controlUser(cs: ControlSession): Promise<CurrentUser> {
-  // their account in the engine of the session's workspace (a WordPress workspace's from C4 step 9)
-  const engine = (await workspaceEngine(cs.tenantKey)) === "wordpress" ? "wordpress" : "strapi";
-  const cacheKey = `${engine}:${cs.email}`;
+  // their account in the engine of the session's workspace (a WordPress workspace's from C4 step 9; a Rust workspace has none, R3)
+  const ws = await workspaceEngine(cs.tenantKey);
+  const engine = ws === "wordpress" ? "wordpress" : "strapi";
+  const cacheKey = `${ws ?? "strapi"}:${cs.email}`;
   let hit = engineAccounts.get(cacheKey);
   if (!hit || Date.now() - hit.at > 30_000) {
     let account: AdminUser | null = null;
-    try { account = await withEngineAdapter(engine, (a) => a.auth.findUserByEmail(cs.email)); } catch { account = null; }
+    try { account = ws === "rust" ? null : await withEngineAdapter(engine, (a) => a.auth.findUserByEmail(cs.email)); } catch { account = null; }
     hit = { at: Date.now(), account };
     if (engineAccounts.size > 5000) engineAccounts.clear();
     engineAccounts.set(cacheKey, hit);
@@ -2363,7 +2391,7 @@ export function clampAgentLevel(a: AgentLevel, b: AgentLevel): AgentLevel { retu
  * workspace admin never having turned it on vs. AGENT_ENABLED=0). */
 export type AgentPolicy = {
   level: AgentLevel; tools: string[] | null; contentTypes: string[] | null; tenantKey: string | null; model: string;
-  reason?: "disabled" | "unscoped" | "plan" | "not_granted";
+  reason?: "disabled" | "unscoped" | "plan" | "not_granted" | "engine";
   /** The tenant's own publicTemplate/engine — lib/agent/tools.ts's
    * page-building tools (get_page_blocks/insert_blocks/replace_block/
    * remove_block/list_block_types) need this to translate a page's stored
@@ -2390,7 +2418,9 @@ export async function resolveAgentPolicy(user: CurrentUser): Promise<AgentPolicy
   // session to some ambient autonomy level.
   if (!eff) return { ...empty, reason: "unscoped" };
   const dialect = dialectOf(eff.publicTemplate);
-  const engine = eff.engine || "strapi";
+  // the agent works on Strapi and WordPress workspaces; a Rust workspace's (R3) waits for its job runner to reach that engine
+  if (eff.engine === "rust") return { ...empty, tenantKey: eff.key, dialect, reason: "engine" };
+  const engine = eff.engine === "wordpress" ? "wordpress" : "strapi";
   if (eff.plan === "free" || !eff.plan) return { ...empty, tenantKey: eff.key, dialect, engine, reason: "plan" };
 
   const tenantAgent = (eff.features || {}).agent || {};
@@ -2849,7 +2879,14 @@ type NewJob = {
   lang: "en" | "th"; threadId: string | null; budget?: AgentJobInput["budget"]; checkpoint?: unknown;
 };
 
+/** Background jobs and schedules run on Strapi and WordPress workspaces; a Rust workspace's (R3) wait for the job runner to reach
+ * that engine, so none is made there rather than one that would run against the wrong engine. */
+function assertJobsEngine(eff: Tenant): void {
+  if (eff.engine === "rust") throw new CmsError("Background jobs are not available for this workspace's engine yet.", 409);
+}
+
 async function insertAgentJob(user: CurrentUser, eff: Tenant, policy: AgentPolicy, limits: JobPlanLimits, j: NewJob): Promise<any> {
+  assertJobsEngine(eff);
   await assertControlJobLevel(j.requiredLevel);
   const unfinished = (await countJobs(eff.key, "queued")) + (await countJobs(eff.key, "running")) + (await countJobs(eff.key, "paused"));
   if (unfinished >= limits.agentQueuedJobs) {
@@ -3041,7 +3078,14 @@ async function checkOwner(row: OwnedRow) {
 
 /** Runs `fn` in an acting session: the scheduler's credential authenticates, the owner's identity and tenant apply. */
 async function actAsOwner<T>(engine: "strapi" | "wordpress", tenantKey: string, user: CurrentUser, jobId: string, actorRef: string, fn: () => Promise<T>): Promise<T> {
-  const token = engine === "wordpress" ? await schedulerWpToken() : await schedulerStrapiToken();
+  // C4 step 10: in a workspace with a service account of its own, a job webx-control holds (whose calls carry its token) works on
+  // that account (lib/workspaceCredentials.ts): the engines refuse it without the token, and believe it for its workspace only. The
+  // bookkeeping a job does stays on the shared account (strapiBookkeeping puts that in place around it)
+  let own: string | null = null;
+  if (controlQueueConfig()) {
+    try { own = await workspaceCredential(tenantKey, engine); } catch { throw new CmsError("This workspace's engine credential cannot be had", 503); }
+  }
+  const token = own ?? (engine === "wordpress" ? await schedulerWpToken() : await schedulerStrapiToken());
   if (!token) throw new CmsError("No service credential is configured for background jobs", 500);
   return withServiceToken(token, () =>
     withActingSession({ engine, tenantKey, email: user.email!, user, jobId }, () => withAgentActor(actorRef, fn)));
@@ -3123,6 +3167,7 @@ export async function createAgentSchedule(input: AgentScheduleInput): Promise<an
   assertNotActing("create schedules");
   const user = await requireUser();
   const { eff, policy, limits } = await schedulePreconditions(user);
+  assertJobsEngine(eff);
   const lang = input.lang === "th" ? "th" : "en";
   const { recurrence, job, params } = await checkSchedule(eff, policy, input, lang);
   const active = await countActiveSchedules(eff.key);
@@ -3494,6 +3539,11 @@ export const governed = {
       assertCanActOnTenant(eff, tenantKey);
       const target = await resolveTenantByKey(tenantKey);
       if (!target) throw new CmsError("Unknown workspace", 404);
+      // C4 step 10: a workspace's service account (svc-<key>) is the operator's to make (webx-control/tools/engine-credentials.mjs):
+      // the engines take its workspace from its name
+      if (/^svc-/i.test(String(input.email || "").trim()) || /^svc-/i.test(String((input as any).username || "").trim())) {
+        throw new CmsError("Names starting with svc- are kept for the workspaces' service accounts.", 400);
+      }
       const mode = await switchedMode(tenantKey);
       if (mode) return addControlMember(target, mode, input, caller);
       // Seat limit applies to the TARGET tenant regardless of whether the
@@ -4099,7 +4149,10 @@ async function ensureWordpressTenantTerm(key: string): Promise<void> {
  * admin::users/create_users permission this needs — WebX's own tenant check
  * in governed.auth below is what actually authorizes the call, not the
  * backend's native RBAC. */
-async function withEngineAdapter<T>(engine: "strapi" | "wordpress", fn: (adapter: CmsAdapter) => Promise<T>): Promise<T> {
+async function withEngineAdapter<T>(engine: "strapi" | "wordpress" | "rust", fn: (adapter: CmsAdapter) => Promise<T>): Promise<T> {
+  // a Rust workspace has no shared account (R3): what is asked of it there goes on the calling person's own credential, and its
+  // adapter refuses what the engine does not keep (people, roles: webx-control keeps them)
+  if (engine === "rust") return fn(rustAdapter());
   if (engine === "wordpress") {
     const token = await schedulerWpToken();
     if (!token) throw new CmsError("No WordPress service credential configured", 500);
