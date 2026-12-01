@@ -437,6 +437,11 @@ export function createBroker(cfg: IdentityConfig, fetchImpl: typeof fetch = fetc
         throw e;
       }
     },
+    /** webx-control's 60-second token for an engine call (C4 step 8, D18): for a session (`sessionId`, `tenantKey`), or for the
+     * background job a worker is running (`purpose: "job"`, `jobId`, `ownerEmail`, `tenantKey`). */
+    async engineToken(body: Record<string, string>): Promise<{ token: string; expiresAt: number }> {
+      return (await call("POST", "/internal/engine-token", body, 5000)).data;
+    },
     /** The person's own second factor (step 4's /api/auth/mfa), with their own access token rather than the broker credential. */
     async mfa(accessToken: string, what: "status" | "start" | "confirm" | "disable", body?: { code?: string }): Promise<any> {
       return (await call(what === "status" ? "GET" : "POST", `/api/auth/mfa/${what}`, what === "status" ? undefined : body ?? {}, 8000, { as: accessToken })).data;

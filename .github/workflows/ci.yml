@@ -150,6 +150,10 @@ jobs:
           DGA_EDITOR_PASSWORD: ci-dga-pw-${{ github.run_id }}
           PEA_EDITOR_PASSWORD: ci-pea-pw-${{ github.run_id }}
           MFA_ENABLED: "false" # webx-studio's own login flow is what's under test, not this demo gate
+          # C4 step 8: who is acting is believed from webx-control's signed token; here webx-control is a stand-in the acting
+          # conformance test below starts on this port, with its own key (tests/conformance/strapi-acting.conformance.test.ts)
+          WEBX_CONTROL_URL: http://127.0.0.1:1499
+          WEBX_CONTROL_ENGINE_TOKEN: ci-mock-engine-token
         run: npx strapi develop > /tmp/strapi.log 2>&1 &
       - name: Wait for Strapi to finish booting and seeding
         run: |
@@ -209,7 +213,11 @@ jobs:
           CONFORMANCE_MAIN_PASSWORD: ci-dga-pw-${{ github.run_id }}
           CONFORMANCE_OTHER_EMAIL: pea-editor@pea.local
           CONFORMANCE_OTHER_PASSWORD: ci-pea-pw-${{ github.run_id }}
-        run: node --import ./tests/setup/register.mjs --import tsx --test tests/conformance/strapi.conformance.test.ts
+          # C4 step 8: acting on webx-control's signed token (the stand-in on this port, the Strapi above pointing at it)
+          CONFORMANCE_CONTROL_PORT: "1499"
+          CONFORMANCE_ENGINE_TOKEN: ci-mock-engine-token
+          CONFORMANCE_SCHEDULER_PASSWORD: ci-scheduler-pw
+        run: node --import ./tests/setup/register.mjs --import tsx --test tests/conformance/strapi.conformance.test.ts tests/conformance/strapi-acting.conformance.test.ts
 
   # Track C3: with the audit log in webx-control, a real editor's governed changes
   # land there (scoped, append-only), and none reach Strapi's own audit table.
@@ -248,6 +256,9 @@ jobs:
           # Studio's cross-tenant write guard (trueOwnerOf) asks Strapi who owns an entry; without this a background job, the
           # release scheduler and every guarded write would run unchecked (matches STRAPI_INTERNAL_SECRET on Studio below)
           WEBX_INTERNAL_SECRET: ci-internal-secret
+          # C4 step 8: who is acting is believed from webx-control's signed token in a workspace that signs in through it (the
+          # identity specs switch dga and pea), and from the old headers in one that does not (the job spec's dga, still legacy)
+          WEBX_CONTROL_ENGINE_TOKEN: ci-engine-token
         run: npx strapi develop > /tmp/strapi.log 2>&1 &
       - name: Start webx-control with its service token and the sign-in broker credential
         working-directory: webx-control
@@ -259,6 +270,8 @@ jobs:
           # secrets are sealed under a key of control's own, a throwaway one here. Access tokens last 60 seconds (--token-ttl), so
           # the spec sees one run out for real; only sessions made by webx-control use them, and no other spec makes one.
           WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
+          # the engines' read-only credential (C4 step 8: Strapi asks each workspace's mode with it)
+          WEBX_CONTROL_ENGINE_TOKEN: ci-engine-token
         run: WEBX_CONTROL_SECRET_KEY="$(openssl rand -base64 32)" ./target/release/webx-control --db /tmp/control.db --port 1400 --token-ttl 60 > /tmp/control.log 2>&1 &
       - name: Wait for Strapi to finish booting and seeding
         run: |
@@ -307,6 +320,8 @@ jobs:
           # identity-control-plane.spec.ts sets dga and pea to "both" (and back)
           WEBX_CONTROL_IDENTITY: both
           WEBX_CONTROL_AUTH_TOKEN: ci-identity-broker-token
+          # C4 step 8: Strapi above checks webx-control's acting tokens, so Studio leaves a person's role to it
+          WEBX_ENGINE_CHECKS_ACTING: "1"
         run: npm run dev > /tmp/webx-studio.log 2>&1 &
       - name: Wait for webx-studio to be ready
         run: |

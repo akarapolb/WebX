@@ -11,6 +11,9 @@ import { seedCollectionPages } from './seed/seedCollectionPages';
 import { seedFormPages } from './seed/seedFormPages';
 import { adminTenantFor, resolveCustomRolePerms } from './utils/custom-role';
 import { auditedByWebx } from './utils/governed-audit';
+import { acting as actingWiring, actingConfig, validTenantKey, verifyActingToken, type ActingClaims } from './utils/webx-token';
+import { actingAccess, contentActionOf, policyRoleName } from './utils/acting-rules';
+import { isServiceAccount } from './utils/service-accounts';
 
 /** content type ที่ผูกกับ tenant (ต้อง scope) — exported so
  * api/internal/controllers/internal.ts's tenantOf() can validate its own
@@ -115,12 +118,14 @@ async function isSuperAdmin(strapi: any, user: any): Promise<boolean> {
   try { const rs = await strapi.db.query('admin::role').findMany({ where: { id: { $in: ids } }, select: ['code'] }); return rs.some((r: any) => r.code === 'strapi-super-admin'); }
   catch { return false; }
 }
-async function stripPolicyFields(strapi: any, user: any, uid: string, data: any) {
+/** `signed`: the call is made for someone on webx-control's token (C4 step 8), who is policed as the Strapi role their base role stands
+ * for (utils/acting-rules.ts), and as a super admin only if webx-control says they are one. */
+async function stripPolicyFields(strapi: any, user: any, uid: string, data: any, signed?: ActingClaims) {
   if (!data || typeof data !== 'object') return data;
-  if (await isSuperAdmin(strapi, user)) return data; // super admins bypass field policies
+  if (signed ? signed.superAdmin : await isSuperAdmin(strapi, user)) return data; // super admins bypass field policies
   const policies = await getFieldPolicies(strapi);
   if (!policies.length) return data;
-  const names = await roleNamesOf(strapi, user);
+  const names = signed ? [policyRoleName(signed.role)].filter((n): n is string => Boolean(n)) : await roleNamesOf(strapi, user);
   if (!names.length) return data;
   const forbidden = new Set<string>();
   for (const p of policies) {
@@ -151,32 +156,82 @@ async function effectiveTenant(strapi: any) {
   return null;
 }
 
-const SCHEDULER_EMAIL = (process.env.STRAPI_SCHEDULER_EMAIL || 'scheduler@webx.local').toLowerCase();
-
 function requestHeader(reqCtx: any, name: string): string {
   const v = reqCtx?.get ? reqCtx.get(name) : reqCtx?.request?.header?.[name];
   return typeof v === 'string' ? v : '';
 }
 
+type Acting = { email: string; tenant: any; user: any; signed?: ActingClaims };
+
+/** A workspace by its key, for a call made for someone on webx-control's token (the token names the workspace by key). */
+let tenantKeys: { at: number; map: Map<string, { key: string; id: number }> } = { at: 0, map: new Map() };
+async function tenantByKey(strapi: any, key: string) {
+  const now = Date.now();
+  if (now - tenantKeys.at > 30_000 || !tenantKeys.map.has(key)) {
+    const list = await strapi.db.query('api::tenant.tenant').findMany({ select: ['id', 'key'], limit: 1000 });
+    tenantKeys = { at: now, map: new Map(list.map((t: any) => [t.key, { key: t.key, id: t.id }])) };
+  }
+  return tenantKeys.map.get(key) || null;
+}
+
 /**
- * webx-studio's background agent jobs call Strapi with the scheduler service
- * account (a Super Admin) and name the job's owner in X-WebX-Acting-Email and
- * X-WebX-Acting-Tenant. webx-studio enforces the owner's scope itself; this is
- * the backstop. The headers are honoured only from the scheduler account, and
- * only to narrow: the owner must belong to the named tenant, and the write is
- * then scoped and field-policed as that owner. From anyone else they are
- * ignored, since their own session already scopes them.
+ * Who a call is made for, when a service account (utils/service-accounts.ts) makes it on someone else's behalf: a person signed in
+ * through webx-control, or a background job's owner. From any other account the acting headers are ignored, since its own session
+ * scopes it.
+ *
+ * C4 step 8: X-WebX-Acting carries webx-control's signed 60-second token (utils/webx-token.ts), and the person, their workspace,
+ * their base role and their custom role are taken from it: their workspace's people are webx-control's then, not this roster's.
+ * The old unsigned headers (X-WebX-Acting-Email, X-WebX-Acting-Tenant) are believed only for a workspace that does not sign in
+ * through webx-control (whose people are still the roster's, which they are checked against, as before): in one that does, whoever
+ * holds a service account's credential could otherwise name anyone. WEBX_LEGACY_ACTING=1 believes them everywhere (a rollback); with
+ * WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN unset, step 8 is off and the old headers are all there is.
  */
-async function actingIdentity(strapi: any, reqCtx: any): Promise<{ email: string; tenant: any; user: any } | null> {
+async function actingIdentity(strapi: any, reqCtx: any): Promise<Acting | null> {
+  const token = requestHeader(reqCtx, 'x-webx-acting');
   const email = requestHeader(reqCtx, 'x-webx-acting-email').toLowerCase();
   const tenantKey = requestHeader(reqCtx, 'x-webx-acting-tenant');
-  if (!email && !tenantKey) return null;
-  if (String(reqCtx?.state?.user?.email || '').toLowerCase() !== SCHEDULER_EMAIL) return null;
+  if (!token && !email && !tenantKey) return null;
+  if (!isServiceAccount(reqCtx?.state?.user?.email)) return null;
+  const cfg = actingConfig();
+  if (token) {
+    if (!cfg) throw new errors.ForbiddenError('This Strapi does not check acting tokens: set WEBX_CONTROL_URL and WEBX_CONTROL_ENGINE_TOKEN.');
+    const v = await verifyActingToken(token, actingWiring(cfg).keyFor, Math.floor(Date.now() / 1000));
+    if (v.ok === false) throw new errors.ForbiddenError(`The acting token is not good: ${(v as { why: string }).why}.`);
+    const c = (v as { claims: ActingClaims }).claims;
+    // the old headers, sent beside it for a Strapi from before step 8, have to say the same
+    if ((email && email !== c.email) || (tenantKey && tenantKey !== c.tenantKey)) throw new errors.ForbiddenError('The acting headers do not match the token.');
+    const tenant = await tenantByKey(strapi, c.tenantKey);
+    if (!tenant) throw new errors.ForbiddenError('The token names a workspace this Strapi does not have.');
+    // their own engine account, if they have one: what "their own" entries are (createdBy), and who is recorded as having written
+    const user = await strapi.db.query('admin::user').findOne({ where: { email: c.email }, populate: ['roles'] });
+    return {
+      email: c.email,
+      tenant: { ...tenant, customRoleAssignments: c.customRole ? { [c.email]: c.customRole } : {} },
+      user: user && user.isActive !== false ? user : null,
+      signed: c,
+    };
+  }
+  if (cfg && process.env.WEBX_LEGACY_ACTING !== '1') {
+    if (!validTenantKey(tenantKey)) throw new errors.ForbiddenError('The acting workspace is not named.');
+    let mode: string;
+    try {
+      mode = await actingWiring(cfg).mode(tenantKey);
+    } catch {
+      throw new errors.ForbiddenError('webx-control cannot be asked whether this workspace needs a signed acting token.');
+    }
+    if (mode !== 'legacy') throw new errors.ForbiddenError('This workspace signs in through webx-control: who is acting is believed only from its signed token (X-WebX-Acting).');
+  }
   const tenant = email ? await adminTenantFor(strapi, email) : null;
   if (!tenant || tenant.key !== tenantKey) throw new errors.ForbiddenError('The acting user does not belong to this workspace.');
   const user = await strapi.db.query('admin::user').findOne({ where: { email }, populate: ['roles'] });
   if (!user || user.isActive === false) throw new errors.ForbiddenError('The acting user is not an active account.');
   return { email, tenant, user };
+}
+
+/** The id of the engine account an entry was made by (createdBy), for "own" entries. */
+async function createdByOf(strapi: any, uid: string, documentId: string): Promise<number | null> {
+  const row = await strapi.db.query(uid).findOne({ where: { documentId }, populate: { createdBy: true } });
+  return row?.createdBy?.id ?? null;
 }
 
 /** ล้างข้อมูล log/version/event ที่เก่ากว่า 90 วัน (กันตารางบวม) */
@@ -227,6 +282,17 @@ export default {
       // admins never carry a customRoleAssignments entry to begin with
       // (they're not in any tenant's adminEmails), so this is naturally a
       // no-op for them without needing its own isSuperAdmin check.
+      // C4 step 8: for someone acting on webx-control's token, their base role's content actions first (utils/acting-rules.ts): the
+      // call is a service account's, so Strapi's own admin roles do not narrow it
+      const signed = acting?.signed;
+      let ownOnly = false;
+      if (signed) {
+        const access = actingAccess(signed.role, signed.superAdmin, contentActionOf(action));
+        if (access === 'none') throw new errors.ForbiddenError(`Your role (${signed.role || 'none'}) does not permit this in this workspace.`);
+        ownOnly = access === 'own';
+      }
+      const ownId: number = acting?.user?.id ?? 0; // no engine account: nothing is theirs (0 matches no row)
+
       const crp = await resolveCustomRolePerms(strapi, eff, adminEmail, context.uid);
       if (crp) {
         const need = action === 'create' ? 'create' : action === 'update' ? 'update' : action === 'delete' ? 'delete'
@@ -264,7 +330,7 @@ export default {
           }
         }
         if (READS.has(action)) {
-          const tf = { tenant: { key: eff.key } };
+          const tf: any = ownOnly ? { $and: [{ tenant: { key: eff.key } }, { createdBy: { id: ownId } }] } : { tenant: { key: eff.key } };
           context.params.filters = context.params.filters ? { $and: [context.params.filters, tf] } : tf;
         } else if (action === 'create') {
           context.params.data = { ...(context.params.data || {}), tenant: eff.id };
@@ -282,9 +348,24 @@ export default {
         }
       }
 
+      // C4 step 8: what an author may change is what they made (Strapi's Author: the entry's createdBy)
+      if (ownOnly && context.params.documentId && !READS.has(action)) {
+        if ((await createdByOf(strapi, context.uid, context.params.documentId)) !== ownId) {
+          throw new errors.ForbiddenError('Your role permits this only on entries you made.');
+        }
+      }
+      if (ownOnly && context.params.documentId && READS.has(action)) {
+        const made = await createdByOf(strapi, context.uid, context.params.documentId);
+        if (made !== null && made !== ownId) throw new errors.ForbiddenError('Your role permits reading only entries you made.');
+      }
+      // and who wrote it is the person, where they have an engine account, not the service account the call came on
+      if (signed && acting?.user && context.params.data && (action === 'create' || action === 'update')) {
+        context.params.data = { ...context.params.data, ...(action === 'create' ? { createdBy: acting.user.id } : {}), updatedBy: acting.user.id };
+      }
+
       // Field-level RBAC — strip ฟิลด์ที่ role นี้ห้ามเขียน ก่อนบันทึกจริง
       if ((action === 'create' || action === 'update') && adminEmail && context.params?.data) {
-        try { context.params.data = await stripPolicyFields(strapi, adminUser, context.uid, context.params.data); } catch (e) { /* fail-open */ }
+        try { context.params.data = await stripPolicyFields(strapi, adminUser, context.uid, context.params.data, signed); } catch (e) { /* fail-open */ }
         if (crp && (crp.hidden.length || crp.readonly.length)) {
           const forbidden = new Set<string>([...crp.hidden, ...crp.readonly]);
           const out: any = {};

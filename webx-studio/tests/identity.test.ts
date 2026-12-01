@@ -681,4 +681,50 @@ describe("the step 6 review: what a session made by webx-control may reach", () 
       await assert.doesNotReject(lib.gov.assertControlJobLevel("draft_submit"));
     });
   });
+
+  // ---- C4 step 8: Strapi believes who is acting from webx-control's signed token
+  it("a call for a person signed in through webx-control carries webx-control's signed token, asked once a minute", async () => {
+    live("S60");
+    let minted = 0;
+    extra = (c) => {
+      if (c.url !== `${CONTROL}/internal/engine-token`) return null;
+      minted++;
+      assert.equal(c.headers.Authorization, `Bearer ${BROKER}`, "with the broker credential");
+      assert.deepEqual(JSON.parse(c.body || "{}"), { sessionId: "S60", tenantKey: "dga" });
+      return jsonRes({ data: { token: "signed-acting-token", expiresAt: now() + 60 } });
+    };
+    try {
+      await inRequest(cookie(mint(claims({ sid: "S60" }))), async () => {
+        const auth = await lib.auth.engineAuth();
+        assert.deepEqual(auth, { credential: "scheduler-token", acting: { email: "ann@dga.local", tenantKey: "dga", token: "signed-acting-token" } });
+        const h = lib.auth.engineAuthHeaders("strapi", auth!);
+        assert.equal(h["X-WebX-Acting"], "signed-acting-token");
+        assert.equal(h["X-WebX-Acting-Email"], "ann@dga.local", "the old headers beside it, for a Strapi from before step 8");
+        await lib.auth.engineAuth();
+        assert.equal(minted, 1, "kept until shortly before it ends");
+      });
+    } finally {
+      extra = null;
+    }
+  });
+
+  it("where Strapi checks the token, an author writes whatever their Strapi account is, and a viewer still does not", async () => {
+    process.env.WEBX_ENGINE_CHECKS_ACTING = "1";
+    try {
+      live("S61", { role: "author" });
+      await inRequest(cookie(mint(claims({ sid: "S61", role: "author" }))), async () => {
+        await assert.doesNotReject(lib.gov.assertControlContentWrite("api::article.article", "create content"));
+      });
+      live("S62", { role: "viewer" });
+      await inRequest(cookie(mint(claims({ sid: "S62", role: "viewer" }))), async () => {
+        await assert.rejects(lib.gov.assertControlContentWrite("api::article.article", "create content"), (e: any) => e.status === 403);
+      });
+    } finally {
+      delete process.env.WEBX_ENGINE_CHECKS_ACTING;
+    }
+    live("S63", { role: "author" });
+    await inRequest(cookie(mint(claims({ sid: "S63", role: "author" }))), async () => {
+      await assert.rejects(lib.gov.assertControlContentWrite("api::article.article", "create content"), (e: any) => e.status === 403, "without it, as in step 6");
+    });
+  });
 });

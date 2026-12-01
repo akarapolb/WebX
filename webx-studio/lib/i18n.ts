@@ -964,6 +964,7 @@ export const DICT: Record<string, Entry> = {
   "u.role.admin": { en: "Admin", th: "ผู้ดูแล" },
   "u.role.editor": { en: "Editor", th: "บรรณาธิการ" },
   "u.role.author": { en: "Author", th: "ผู้เขียน" },
+  "u.role.viewer": { en: "Viewer", th: "ผู้อ่าน" },
   "u.workspace": { en: "Viewing users for", th: "กำลังดูผู้ใช้ของ" },
   "u.workspaceHint": { en: "Includes workspaces not shown in the sidebar switcher (e.g. WordPress-hosted ones).", th: "รวมถึง workspace ที่ไม่แสดงในตัวสลับด้านข้าง (เช่น ที่ใช้ WordPress)" },
   "u.remove": { en: "Remove", th: "ลบ" },

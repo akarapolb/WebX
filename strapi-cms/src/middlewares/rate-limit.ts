@@ -18,6 +18,8 @@
  * scheduler account entirely, the same way requireUnscoped()-style
  * exemptions work elsewhere in this system for the one caller that's
  * infrastructure, not a person hitting "sign in" too many times. */
+import { isServiceAccount } from '../utils/service-accounts';
+
 const hits = new Map<string, number[]>();
 
 function hit(key: string, max: number, windowMs: number): boolean {
@@ -34,8 +36,6 @@ function hit(key: string, max: number, windowMs: number): boolean {
   return true;
 }
 
-const SCHEDULER_EMAIL = (process.env.STRAPI_SCHEDULER_EMAIL || 'scheduler@webx.local').toLowerCase();
-
 export default (_config: any, _ctx: any) => {
   return async (ctx: any, next: any) => {
     if (ctx.method === 'POST') {
@@ -51,7 +51,8 @@ export default (_config: any, _ctx: any) => {
       let ok = true;
       if (p === '/admin/login' || p === '/admin/forgot-password' || p === '/api/mfa/verify') {
         const email = String(ctx.request.body?.email || '').toLowerCase();
-        if (email !== SCHEDULER_EMAIL) {
+        // the service accounts (utils/service-accounts.ts, C4 step 8: the scheduler's, and any per-workspace one) are infrastructure
+        if (!isServiceAccount(email)) {
           ok = hit('login:' + ip + ':' + (email || 'unknown'), 10, 10 * 60 * 1000); // 10 ครั้ง/10 นาที ต่อ (ip, email)
         }
       } else if (p.indexOf('/api/') === 0) {

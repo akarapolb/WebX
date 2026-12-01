@@ -5,7 +5,8 @@ credentials, sessions, in `webx-control` only, switched off, nothing calling the
 with `mode`, the role catalogue and the copy from Strapi; MFA in webx-control; Studio's engine calls behind one module), none of which changes who
 can sign in: every workspace is `legacy`. Step 6 (sign-in through webx-control beside the old session) was built on 2026-11-30, switched off and with every workspace `legacy`,
 and reviewed on 2026-12-01; step 7 (a switched workspace's people, roles, SSO and MFA requirement kept in webx-control) was built on 2026-12-01 on
-the user's go-ahead, still switched off; steps 8 and up are not started. A Studio session switch is security-critical
+the user's go-ahead, still switched off, and reviewed the same day; step 8 (Strapi believes who is acting only from webx-control's signed
+token) was built on 2026-12-01 on the user's go-ahead, off until Strapi has the engine credential; steps 9 and up are not started. A Studio session switch is security-critical
 (`docs/target-architecture.md`, Risks), so no step that changes who can sign in to Studio started before this plan was reviewed. The user
 answered the review on 2026-11-30: D16 to D23 (section 6) each take their recommendation, which is what steps 1 to 5 already follow, and the
 14 rules added while building those steps are confirmed (end of section 6). The user gave the go-ahead for step 6 the same day. D10 (users, roles and OIDC
@@ -773,6 +774,51 @@ own route handlers. Two of them found the same high one on their own. All are fi
 - Proof: extend the C1 conformance suite (`tests/conformance/suite.ts` lists auth as a TODO) with acting cases: forged,
   expired, other-workspace and other-engine tokens refused; `viewer` cannot write; custom role honoured; a credential alone
   refused; run against Strapi. Rollback: unset.
+
+**Step 8 status, 2026-12-01: built and tested; off unless Strapi has `WEBX_CONTROL_URL` and `WEBX_CONTROL_ENGINE_TOKEN`, and every
+workspace is still `legacy`.** What was built, and where it differs from the list:
+- `strapi-cms/src/utils/webx-token.ts`: webx-control's acting token checked as webx-control checks its own (EdDSA only, the key its
+  `kid` names in webx-control's published key set, the signature in its one canonical spelling, `iss`, `aud` "engine", the times with
+  30 seconds of leeway, and every claim a verifier relies on: the person, the workspace, the role and custom role, the super-admin flag,
+  and a session or a job). The key set is kept five minutes, fetched again for a key id it has not seen at most once a minute, and kept
+  a day while webx-control cannot be reached, as Studio keeps it.
+- The document hook (`src/index.ts`, `actingIdentity`): a call from a service account carrying `X-WebX-Acting` acts for the person the
+  token names, in its workspace (the tenant is found by the token's key), with their base role and custom role from the token: their
+  workspace's people are webx-control's then, not the Strapi roster's, so a person webx-control made (a viewer with no Strapi account)
+  can work. The old headers sent beside it must say the same. **The old unsigned headers are believed only for a workspace that does
+  not sign in through webx-control** (new engine route `GET /engine/tenants/<key>/sign-in`, kept 30 seconds; when webx-control cannot be
+  asked they are refused), and checked against the roster as before; `WEBX_LEGACY_ACTING=1` believes them everywhere (a rollback).
+  **Differs:** the list said they stop altogether; per workspace keeps the job runner and every workspace still on `legacy` working.
+- The base role's content actions (`src/utils/acting-rules.ts`, webx-control's catalogue): admin and editor everything; author reads,
+  changes and deletes only what they made (Strapi's Author: the entry's `createdBy`) and does not publish; viewer reads only; a super
+  admin acting in a workspace everything there; a role the catalogue does not know nothing. An entry made for someone is recorded as
+  theirs (`createdBy`, `updatedBy`) where they have a Strapi account. Field policies match the Strapi role the base role stands for
+  (admin and editor: Editor; author: Author; viewer: Viewer): the mapping section 5 left for here.
+- Service accounts (`src/utils/service-accounts.ts`): the scheduler's account and any in `WEBX_SERVICE_ACCOUNTS` (for step 10's
+  per-workspace credentials), in the document hook and the sign-in rate limit.
+- Studio: each engine call for a person signed in through webx-control, or for a background job, carries webx-control's token
+  (`POST /internal/engine-token`, kept until 15 seconds before it ends) in `X-WebX-Acting`, beside the old headers (for a Strapi from
+  before step 8). A job gets one only where webx-control holds it (its queue) and the workspace signs in through webx-control; elsewhere
+  the old headers serve, as Strapi then wants. With `WEBX_ENGINE_CHECKS_ACTING=1` (the operator saying Strapi checks tokens) Studio's
+  own step-6 write rule leaves the role to Strapi: an author writes (their own), the Strapi account's role no longer matters, and the
+  Users screen offers `viewer`.
+- **Not done, and why:** a service account's credential alone is still unscoped (the release publisher and Studio's bookkeeping
+  call Strapi that way): refusing it needs per-workspace credentials (step 10, "a credential alone refused" moves there). Strapi does
+  not refuse acting calls on types outside its scoped set: Studio's allowlist stays the guard (`assertControlReachable`), as do the
+  `/api/strapi` proxy's rules (the upload plugin and the console routes are outside the document service). The MFA gate's bypass for
+  Studio's own calls stays keyed to the internal secret until step 11: password sessions still call Strapi with a person's own token
+  through Studio. Custom-role definitions are read from Strapi's own records (Studio keeps webx-control's copy in step); the WordPress
+  plugin's `/api/internal/custom-role-permissions` keeps reading the roster until step 9.
+- Proof: `strapi-cms/tests/webx-token.test.ts` (the token checks one by one, the key set's caching, the mode lookup, the role table,
+  the action mapping, field-policy names, service accounts); webx-control's `tools/sessions-test.mjs` (the new engine route);
+  `tests/identity.test.ts` in Studio (the token on a person's engine calls, cached; the eased write rule); and in CI against a real
+  Strapi, `tests/conformance/strapi-acting.conformance.test.ts` with a stand-in webx-control and its own key: an editor's writes are
+  their workspace's; forged, expired, Studio-audience, session-less and malformed tokens refused; headers that disagree with the token
+  refused; a viewer reads and does not write; an author changes only their own and does not publish; a custom role narrows; the old
+  headers refused in a switched workspace and believed in a legacy one; another account's acting headers ignored. The browser spec now
+  sees dga's editor, a viewer of pea in webx-control, read pea's rows there and write nothing.
+- **Cutover:** with this step a Strapi workspace may go to `control` (the gate), with `WEBX_CONTROL_URL` and `WEBX_CONTROL_ENGINE_TOKEN`
+  on Strapi and `WEBX_ENGINE_CHECKS_ACTING=1` on Studio.
 
 **Step 9 - WordPress verifies the acting token** (`wordpress/mu-plugins`).
 - New `webx-identity.php`: Ed25519 verify with libsodium (**unverified** that it is enabled in the image

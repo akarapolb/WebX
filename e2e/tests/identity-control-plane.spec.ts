@@ -10,7 +10,8 @@ import {
 // cookies as designed (no engine token in the browser, the refresh token for /api/auth only and never sent from another
 // site), content read from Strapi as that person through the service credential (Strapi's acting backstop: another
 // workspace's row stays out of reach), two tabs refreshing at once, an access token that has run out refreshed on the way to
-// a page, moving the session to another workspace (where Strapi refuses an editor who is not on its roster), and logging out
+// a page, moving the session to another workspace (where, C4 step 8, Strapi takes who they are from webx-control's signed token:
+// pea's viewer reads and does not write), and logging out
 // ending the session in webx-control at once, so a copied cookie opens nothing.
 //
 // Needs Studio started with WEBX_CONTROL_IDENTITY=both and WEBX_CONTROL_AUTH_TOKEN, webx-control with the same broker
@@ -144,15 +145,20 @@ test.describe.serial("Signing in through webx-control", () => {
     expect(claimsOf(after).sid).toBe(claimsOf(before).sid);
   });
 
-  test("moving the session to another workspace: webx-control moves it, and there Strapi refuses an editor not on its roster", async () => {
+  test("moving the session to another workspace: webx-control moves it, and there the person is what webx-control says, a viewer", async () => {
     const moved = await inPage(page, "/api/auth/switch", { method: "POST", body: { tenantKey: "pea" } });
     expect(moved.status, JSON.stringify(moved.json)).toBe(200);
     const c = claimsOf((await cookie("webx_cs"))!.value);
     expect(c.tid).toBe("pea");
     expect(c.role).toBe("viewer");
     expect((await control("GET", `/internal/sessions/${c.sid}`, BROKER)).json.data.tenantKey).toBe("pea");
-    const there = await inPage(page, "/api/cms/entries/api::service.service?pageSize=1");
-    expect(there.status, "Strapi's acting backstop: dga's editor is not on pea's roster").not.toBe(200);
+    // C4 step 8 (CI's Strapi checks webx-control's acting token): webx-control, not pea's Strapi roster, says who they are there:
+    // pea's viewer reads pea's rows, and writes nothing
+    const there = await inPage(page, "/api/cms/entries/api::service.service?pageSize=100");
+    expect(there.status, JSON.stringify(there.json)).toBe(200);
+    expect(there.json.data.some((d: any) => (d.documentId ?? d.id) === peaServiceId), "pea's service, read as pea's viewer").toBeTruthy();
+    const write = await inPage(page, "/api/cms/entries/api::service.service", { method: "POST", body: { title: "a viewer's" } });
+    expect(write.status, "a viewer writes nothing").toBe(403);
     const back = await inPage(page, "/api/auth/switch", { method: "POST", body: { tenantKey: "dga" } });
     expect(back.status).toBe(200);
   });

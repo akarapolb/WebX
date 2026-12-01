@@ -352,6 +352,9 @@ try {
   const crs = await call("GET", "/engine/tenants/dga/custom-roles", ENGINE);
   check("an engine reads a workspace's custom roles, and only that workspace's", crs.status === 200 && crs.json.data.length === 1 && crs.json.data[0].roleKey === "reviewer" && crs.json.data[0].permissions["api::faq.faq"].view === true);
   check("a bad workspace key is a 404, and the custom roles need the engine credential", (await call("GET", "/engine/tenants/BAD/custom-roles", ENGINE)).status === 404 && (await call("GET", "/engine/tenants/dga/custom-roles", SERVICE)).status === 401);
+  // C4 step 8: whether an engine must have a signed acting token for a workspace
+  const modeOf = async (key) => (await call("GET", `/engine/tenants/${key}/sign-in`, ENGINE)).json?.data?.mode;
+  check("an engine reads how a workspace signs in, and nothing else of its settings", (await modeOf("dga")) === "both" && (await modeOf("no-such")) === "legacy" && !("issuer" in (await call("GET", "/engine/tenants/dga/sign-in", ENGINE)).json.data) && (await call("GET", "/engine/tenants/dga/sign-in", AUTH)).status === 401);
 
   // ---- rotating the signing key (A -> B, then A retired); refresh tokens are not signed, so they outlive both
   const rot = (await signIn({ issuer: PLATFORM, subject: "sub-root", email: "root@example.org", tenantKey: "orst" })).json.data;

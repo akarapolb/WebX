@@ -2057,9 +2057,13 @@ export async function assertControlContentWrite(uid: string | null, what: string
   // other bookkeeping never depended on Strapi's roles, except what decides what the public site shows: a release publishes its
   // items (as the scheduler, when it is due) and menu items are the site's navigation (C4 step 6 review)
   if (uid && !CONTENT_LIKE_BOOKKEEPING.has(uid) && (BOOKKEEPING_UIDS.has(uid) || heldByControl(uid))) return;
-  const user = await currentUser();
-  const controlMay = cs.scope === "full" && (cs.superAdmin || cs.role === "admin" || cs.role === "editor");
-  const strapiMay = Boolean(user?.roles.some((r) => r === "Editor" || r === "Super Admin"));
+  // C4 step 8: where Strapi checks webx-control's acting token itself (WEBX_ENGINE_CHECKS_ACTING), it applies the person's base
+  // role there (an author writes only their own entries and does not publish, a viewer nothing): an author may write, and the
+  // Strapi account's own role no longer matters. Until then, only an admin or editor whose Strapi account is an Editor or Super Admin
+  const checked = engineChecksActing();
+  const user = checked ? null : await currentUser();
+  const controlMay = cs.scope === "full" && (cs.superAdmin || cs.role === "admin" || cs.role === "editor" || (checked && cs.role === "author"));
+  const strapiMay = checked || Boolean(user?.roles.some((r) => r === "Editor" || r === "Super Admin"));
   if (controlMay && strapiMay) return;
   throw new CmsError(`Your role cannot ${what} with this sign-in yet.`, 403);
 }
@@ -2115,9 +2119,17 @@ function forgetIfOwn(cs: ControlSession, email: string): void {
   if (email.toLowerCase() === cs.email.toLowerCase()) identityWiring()?.status.forget(cs.sid);
 }
 
-/** The roles Studio gives in such a workspace: webx-control's catalogue (roles.rs) without `viewer`, which Strapi has no role for
- * until it takes roles from webx-control (step 8). A custom role sits on `editor`, as it sat on Strapi's Editor before. */
-const CONTROL_ROLES = ["admin", "editor", "author"];
+/** Whether the engines check webx-control's acting tokens themselves (C4 step 8: strapi-cms with WEBX_CONTROL_URL and
+ * WEBX_CONTROL_ENGINE_TOKEN): Studio's own guards for sessions made by webx-control can then leave the person's role to them. Said by
+ * the operator, as WEBX_ENGINE_CHECKS_ACTING=1 on Studio, since Studio cannot see Strapi's settings; read each time. */
+function engineChecksActing(): boolean {
+  return process.env.WEBX_ENGINE_CHECKS_ACTING === "1";
+}
+
+/** The roles Studio gives in such a workspace: webx-control's catalogue (roles.rs). `viewer` only where Strapi checks the acting
+ * token (step 8): a viewer has no Strapi account, which the old headers need. A custom role sits on `editor`, as it sat on Strapi's
+ * Editor before. */
+const controlRoles = () => (engineChecksActing() ? ["admin", "editor", "author", "viewer"] : ["admin", "editor", "author"]);
 /** The role a person new to Strapi gets there: what "both"'s password sign-in and Strapi's acting backstop go by until step 8. */
 const STRAPI_ROLE_FOR: Record<string, string> = { admin: "Editor", editor: "Editor", author: "Author" };
 
@@ -2181,7 +2193,7 @@ async function addControlMember(target: Tenant, mode: "both" | "control", input:
     customRole = role.slice("custom:".length);
     role = "editor";
   }
-  if (!CONTROL_ROLES.includes(role)) throw new CmsError(`The role must be one of ${CONTROL_ROLES.join(", ")}, or a custom role.`, 400);
+  if (!controlRoles().includes(role)) throw new CmsError(`The role must be one of ${controlRoles().join(", ")}, or a custom role.`, 400);
   await assertCustomRoleOf(target.key, customRole);
   const members = await viaBroker((b) => b.members(target.key));
   const already = members.some((m) => m.email === email);
@@ -3445,7 +3457,7 @@ export const governed = {
       const target = await resolveTenantByKey(tenantKey);
       if (!target) throw new CmsError("Unknown workspace", 404);
       // C4 step 7: a workspace whose people webx-control keeps gives webx-control's roles
-      if (await switchedMode(tenantKey)) return CONTROL_ROLES.map((r) => ({ id: r, name: r[0].toUpperCase() + r.slice(1) }));
+      if (await switchedMode(tenantKey)) return controlRoles().map((r) => ({ id: r, name: r[0].toUpperCase() + r.slice(1) }));
       const roles = await withEngineAdapter(target.engine || "strapi", (a) => a.auth.listRoles());
       // a workspace's own administrator cannot hand out the engine's Super Admin role, which belongs to no workspace (found in step 7)
       return eff ? roles.filter((r) => !isEngineSuperRole(r.name)) : roles;
@@ -3535,7 +3547,7 @@ export const governed = {
       if (!mode) throw new CmsError("Roles are changed here once the workspace signs in through webx-control; until then remove the person and add them again.", 409);
       const cs = await managerOf(tenantKey, "change roles");
       const role = String(input.role || "");
-      if (!CONTROL_ROLES.includes(role)) throw new CmsError(`The role must be one of ${CONTROL_ROLES.join(", ")}.`, 400);
+      if (!controlRoles().includes(role)) throw new CmsError(`The role must be one of ${controlRoles().join(", ")}.`, 400);
       const customRole = input.customRole || null;
       await assertCustomRoleOf(tenantKey, customRole);
       // a member's role: adding someone goes through create, with its seat limit and checks (C4 step 7 review)

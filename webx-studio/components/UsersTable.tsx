@@ -23,6 +23,8 @@ export default function UsersTable() {
   // C4 step 7: where webx-control keeps the workspace's people, each row shows their role there and an administrator changes it here
   const [customRoles, setCustomRoles] = useState<{ roleKey: string; name: string }[]>([]);
   const [roleBusy, setRoleBusy] = useState<string | null>(null);
+  // webx-control's base roles this Studio gives (viewer only where Strapi checks the acting token, C4 step 8)
+  const [baseRoles, setBaseRoles] = useState<string[]>(["admin", "editor", "author"]);
   const viaControl = users.some((u) => u.controlRole !== undefined);
 
   // Keeps this page following the sidebar switcher by default, without
@@ -53,6 +55,10 @@ export default function UsersTable() {
     load();
     if (pageTenant) {
       fetch("/api/cms/roles?tenant=" + encodeURIComponent(pageTenant)).then((r) => (r.ok ? r.json() : [])).then((list) => setCustomRoles(Array.isArray(list) ? list : [])).catch(() => {});
+      cms.auth.listRoles(pageTenant).then((rs) => {
+        const ids = rs.map((r) => String(r.id)).filter((id) => ["admin", "editor", "author", "viewer"].includes(id));
+        if (ids.length) setBaseRoles(ids);
+      }).catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageTenant]);
@@ -118,8 +124,8 @@ export default function UsersTable() {
                     <td>{viaControl ? (
                       <select data-testid="user-role" className="vb-sel" disabled={roleBusy === u.email}
                         value={u.customRole ? "custom:" + u.customRole : u.controlRole || ""} onChange={(e) => changeRole(u, e.target.value)}>
-                        {["admin", "editor", "author"].map((r) => <option key={r} value={r}>{t("u.role." + r)}</option>)}
-                        {u.controlRole && !["admin", "editor", "author"].includes(u.controlRole) && !u.customRole && <option value={u.controlRole} disabled>{u.controlRole}</option>}
+                        {baseRoles.map((r) => <option key={r} value={r}>{t("u.role." + r)}</option>)}
+                        {u.controlRole && !baseRoles.includes(u.controlRole) && !u.customRole && <option value={u.controlRole} disabled>{u.controlRole}</option>}
                         {customRoles.length > 0 && (
                           <optgroup label={t("nav.roles")}>
                             {customRoles.map((r) => <option key={r.roleKey} value={"custom:" + r.roleKey}>{r.name}</option>)}

@@ -985,6 +985,7 @@ fn identities_response(conn: &crate::db::Connection, user_id: i64) -> Response {
 ///   GET /engine/users/<email>                 {data: {email, name, disabled, superAdmin, memberships: [{tenantKey, role, customRole}]}}
 ///   GET /engine/roles                         {data: {roles: {admin: [action...], ...}, actions, management}}: the base roles (roles.rs)
 ///   GET /engine/tenants/<key>/custom-roles    {data: [{roleKey, name, permissions, ...}]}: the workspace's custom roles
+///   GET /engine/tenants/<key>/sign-in         {data: {tenantKey, mode}}: legacy, both or control (legacy with no settings), C4 step 8
 async fn engine(State(app): State<Shared>, method: Method, headers: HeaderMap, Path(rest): Path<String>) -> Response {
     if let Err(r) = check_token(app.engine, &headers, "the engine API is off: start with WEBX_CONTROL_ENGINE_TOKEN set") {
         return r;
@@ -1001,6 +1002,12 @@ async fn engine(State(app): State<Shared>, method: Method, headers: HeaderMap, P
             Err(m) => fail(m),
         },
         ["roles"] => Json(json!({"data": roles::catalogue()})).into_response(),
+        // how a workspace signs in, without anything else of its settings (C4 step 8): an engine believes who is acting in a
+        // workspace that signs in through control only from control's signed token, and the old unsigned headers elsewhere
+        ["tenants", key, "sign-in"] if identity::valid_tenant(key) => match sessions::policy(&conn, key) {
+            Ok(p) => Json(json!({"data": {"tenantKey": key, "mode": p.map_or("legacy".to_string(), |p| p.mode)}})).into_response(),
+            Err(m) => fail(m),
+        },
         ["tenants", key, "custom-roles"] if identity::valid_tenant(key) => {
             let q = records::Query { filters: vec![records::Filter { field: "tenantKey".into(), op: "eq".into(), value: key.to_string() }], sort: Some(("roleKey".into(), false)), page: 1, page_size: 500 };
             match records::list(&conn, "custom-role", &q) {
