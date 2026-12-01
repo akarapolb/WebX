@@ -1,5 +1,32 @@
 import { test, expect } from "@playwright/test";
-import { PUBLIC_SITE, TENANT_PAGES, PLACEHOLDER_PATTERN } from "./_helpers";
+import { PUBLIC_SITE, TENANT_PAGES, PLACEHOLDER_PATTERN, WORDPRESS_URL } from "./_helpers";
+
+// The About pages' timeline, mission and bureaus are WordPress posts of types with a body and no excerpt
+// (wordpress/mu-plugins/custom-post-types.php), shown on the page by lib/blockSource.ts. What an editor wrote in them must
+// show on the page, not only their titles. Read from WordPress itself, so it holds for whatever content the site has.
+const ABOUT_TYPES: Record<string, string[]> = { orst: ["mission-item", "org-unit"], royalsociety: ["timeline-event", "mission-item", "org-unit"] };
+for (const [tenant, types] of Object.entries(ABOUT_TYPES)) {
+  test(`${tenant}/about shows what editors wrote for its ${types.join(", ")}`, async ({ page, request }) => {
+    const terms = await (await request.get(`${WORDPRESS_URL}/wp-json/wp/v2/wtenant?slug=${tenant}`)).json();
+    test.skip(!terms?.[0], `WordPress has no ${tenant} workspace`);
+    const written: string[] = []; // each post's text as WordPress renders it (HTML)
+    for (const type of types) {
+      const rows: any[] = await (await request.get(`${WORDPRESS_URL}/wp-json/wp/v2/${type}?wtenant=${terms[0].id}&per_page=50`)).json();
+      console.log(`${tenant} ${type}: ${rows.length} published, excerpt in WordPress's answer: ${rows.some((r) => "excerpt" in r) ? "yes" : "no"}`);
+      for (const r of rows) written.push(String(r.excerpt?.rendered || r.content?.rendered || ""));
+    }
+    await page.goto(PUBLIC_SITE + `/${tenant}/about`);
+    // the text as a reader sees it: tags and entities resolved by the browser, spaces collapsed, its start only (an excerpt may be cut)
+    const expected = (await page.evaluate((htmls) => htmls.map((h) => {
+      const el = document.createElement("div");
+      el.innerHTML = h;
+      return (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 30);
+    }), written)).filter(Boolean);
+    test.skip(!expected.length, `nobody has written text for ${tenant}'s ${types.join(", ")}`);
+    const shown = (await page.locator("main").innerText()).replace(/\s+/g, " ");
+    expect(expected.filter((t) => !shown.includes(t)), `written in WordPress but missing from /${tenant}/about`).toEqual([]);
+  });
+}
 
 // Every page on both tenants: loads, no console errors, no leftover
 // placeholder markers, header/main/footer landmarks present, no broken
