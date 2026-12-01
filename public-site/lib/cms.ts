@@ -291,7 +291,10 @@ async function getWpEntries(tenant: string, restBase: string, locale: Locale = "
     return (rows || []).map((p) => localizeEntry({
       id: p.id,
       title: stripHtml(p.title?.rendered),
-      excerpt: stripHtml(p.excerpt?.rendered),
+      // A post type with a body and no excerpt (the About pages' timeline-event, mission-item and org-unit, and document:
+      // wordpress/mu-plugins/custom-post-types.php) gets no excerpt from WordPress at all, so what its editors wrote is
+      // the body, shown in its place. Where a type has an excerpt, WordPress fills it from the body when left empty.
+      excerpt: stripHtml(p.excerpt?.rendered) || stripHtml(p.content?.rendered),
       content: p.content?.rendered || "",
       date: p.date,
       slug: p.slug || "",

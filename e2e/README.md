@@ -38,7 +38,7 @@ npm run test:isolation      # cross-tenant isolation (needs DGA_EDITOR_PASSWORD 
 
 ## Suite 1 — public-site rendering
 
-No credentials needed. Runs against the built static export. Checks every page on both tenants (`orst`, `royalsociety`) for a clean load, no console errors, no broken image requests, no leftover `[bracketed]` placeholder text, and — as a standing regression guard for the header-nav overlap bug found and fixed in Phase 9/10 — that no two header controls visually overlap at 375/768/1280/1440/1920px.
+No credentials needed. Runs against the built static export. Checks every page on both tenants (`orst`, `royalsociety`) for a clean load, no console errors, no broken image requests, no leftover `[bracketed]` placeholder text, and — as a standing regression guard for the header-nav overlap bug found and fixed in Phase 9/10 — that no two header controls visually overlap at 375/768/1280/1440/1920px. It also checks that each About page shows what editors wrote for its timeline, mission and bureaus, read from WordPress's REST API (`WORDPRESS_URL`).
 
 ## Suite 2 — WebX Studio round trip
 
