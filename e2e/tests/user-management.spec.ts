@@ -121,7 +121,24 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
     expect((await after.json()).length, `${email} should no longer exist in WordPress`).toBe(0);
   });
 
+  /** dga's plan, set in Strapi as its scheduler: the seed gives dga none ("free", one seat, already taken), so adding a person there
+   * is refused by the seat limit unless the plan allows more (as identity-people.spec.ts does). */
+  async function dgaPlan(plan?: string): Promise<string | undefined> {
+    const login = await fetch(`${STRAPI_URL}/admin/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: STRAPI_SCHEDULER_EMAIL, password: STRAPI_SCHEDULER_PASSWORD }) });
+    const auth = { authorization: "Bearer " + ((await login.json()) as any).data.token, "content-type": "application/json" };
+    const rows = ((await (await fetch(`${STRAPI_URL}/content-manager/collection-types/api::tenant.tenant?pageSize=200`, { headers: auth })).json()) as any).results ?? [];
+    const dga = rows.find((t: any) => t.key === "dga");
+    if (plan !== undefined) {
+      const r = await fetch(`${STRAPI_URL}/content-manager/collection-types/api::tenant.tenant/${dga.documentId}`, { method: "PUT", headers: auth, body: JSON.stringify({ plan }) });
+      expect(r.ok, `dga's plan: ${r.status}`).toBeTruthy();
+    }
+    return dga.plan ?? undefined;
+  }
+
   test("creating and removing a user round-trips through Strapi", async ({ page, request }) => {
+    const originalPlan = await dgaPlan();
+    await dgaPlan("pro");
+    test.info().annotations.push({ type: "plan", description: `dga's plan raised from ${originalPlan ?? "none"} to pro for this test` });
     await page.goto(WEBX_STUDIO + "/users");
     await page.getByTestId("users-workspace-picker").selectOption("dga");
     await expect(page.getByTestId("user-row").first()).toBeVisible({ timeout: 10_000 });
@@ -165,6 +182,7 @@ test.describe("WebX Studio user management + public-site rebuild", () => {
         await row.getByTestId("remove-user-btn").click();
         await expect(row).toHaveCount(0, { timeout: 10_000 });
       }
+      await dgaPlan(originalPlan ?? "free").catch(() => {});
     }
   });
 

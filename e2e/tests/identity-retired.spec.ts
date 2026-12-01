@@ -147,7 +147,7 @@ test.describe.serial("The old sign-in retired: everyone through webx-control (C4
     // an editor manages nobody
     const editor = await signIn(browser, "dga", PEOPLE.dgaEditor);
     expect((await send(editor, "post", "/api/cms/auth/users?tenant=dga", { email: `${run}-2@dga.local`, firstname: "x", lastname: "y", roleId: "author" })).status).toBe(403);
-    const removed = await send(admin, "delete", `/api/cms/auth/users/${encodeURIComponent(email)}?tenant=dga`);
+    const removed = await send(admin, "delete", `/api/cms/auth/users/${encodeURIComponent(email)}?tenant=dga&email=${encodeURIComponent(email)}`);
     expect([200, 204], JSON.stringify(removed.json)).toContain(removed.status);
     expect((await control("GET", `/admin/users/${email}`)).json?.data?.memberships ?? []).toEqual([]);
   });

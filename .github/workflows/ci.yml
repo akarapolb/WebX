@@ -536,6 +536,9 @@ jobs:
           cache-dependency-path: webx-studio/package-lock.json
       - working-directory: webx-studio
         run: npm ci
+      # "Rebuild now" builds the public site (webx-studio/lib/publicSiteBuild.ts runs its build next to Studio)
+      - working-directory: public-site
+        run: npm ci
       - name: Boot webx-studio against it, with the agent's model at the mock the agent suite starts
         working-directory: webx-studio
         env:
