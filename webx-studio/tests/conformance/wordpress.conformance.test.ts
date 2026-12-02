@@ -156,3 +156,31 @@ describe("WordPress media: an image stays in its uploader's tenant", {
     }
   });
 });
+
+// WordPress only (the shared suite has no way to ask): WordPress keeps an excerpt only for a post type that has one. A timeline
+// event has a title and a body, and an excerpt sent with one is taken, answered with 201, and not kept: text an editor typed into
+// an Excerpt field for it was lost on save, with nothing to say so. Studio therefore offers no excerpt for a type that has none
+// (lib/cms/wordpress.ts, POST_TYPES).
+describe("WordPress: an excerpt for a type that has none", {
+  skip: configured ? undefined : "needs a live WordPress",
+}, () => {
+  it("is taken with the rest of the request and not kept", async () => {
+    const auth = "Basic " + Buffer.from(`${env("CONFORMANCE_WP_MAIN_USER")}:${env("CONFORMANCE_WP_MAIN_APP_PASSWORD")}`).toString("base64");
+    const headers = { Authorization: auth, "Content-Type": "application/json" };
+    const run = `confwp${Date.now().toString(36)}`;
+    const made = await fetch(`${url}/wp/v2/timeline-event`, {
+      method: "POST", headers,
+      body: JSON.stringify({ title: `${run}-excerpt`, content: "<p>the body</p>", excerpt: "an excerpt", wtenant: [await termOf(MAIN)] }),
+    });
+    assert.equal(made.status, 201, "WordPress takes the request, excerpt and all");
+    const post = await made.json();
+    try {
+      assert.equal("excerpt" in post, false, "its answer has no excerpt");
+      const again = await (await fetch(`${url}/wp/v2/timeline-event/${post.id}?context=edit`, { headers: { Authorization: auth } })).json();
+      assert.equal("excerpt" in again, false, "and it is not there when the post is read back");
+      assert.equal(again.content?.raw, "<p>the body</p>", "the body, which the type does have, was kept");
+    } finally {
+      await fetch(`${url}/wp/v2/timeline-event/${post.id}?force=true`, { method: "DELETE", headers: { Authorization: auth } }).catch(() => {});
+    }
+  });
+});

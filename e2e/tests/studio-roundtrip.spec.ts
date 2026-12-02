@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { WEBX_STUDIO, WORDPRESS_URL, WP_ADMIN_USER, WP_ADMIN_APP_PASSWORD } from "./_helpers";
 
 // Full pipeline: log into WebX Studio (WordPress engine), open a real
@@ -18,41 +18,50 @@ import { WEBX_STUDIO, WORDPRESS_URL, WP_ADMIN_USER, WP_ADMIN_APP_PASSWORD } from
 // workspace does not resolve (governance.ts, fail closed), which is what
 // WordPress's own administrator gets. CI's e2e-full-stack signs in as an
 // ORST editor.
+
+async function signIn(page: Page) {
+  await page.goto(WEBX_STUDIO + "/login");
+  await page.getByRole("tab", { name: "WordPress" }).click();
+  await page.getByPlaceholder("org-editor").fill(WP_ADMIN_USER);
+  await page.getByPlaceholder("xxxx xxxx xxxx xxxx").fill(WP_ADMIN_APP_PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+
+  await expect(page).toHaveURL(/\/dashboard/, { timeout: 15_000 });
+}
+
+/** Opens a seeded Mission Item in the editor and waits for its fields. */
+async function openMissionItem(page: Page) {
+  await page.goto(WEBX_STUDIO + "/content");
+  // Selecting a content type in the sidebar re-fetches its entries
+  // asynchronously and the table can briefly still show the PREVIOUSLY
+  // selected type's rows (observed: clicking a row right after selecting
+  // "Mission Item" sometimes opened a leftover "Post" row instead, which
+  // 404'd when the editor tried to load it as a mission-item — a real
+  // ContentBrowser race, not just test timing, since waiting for the
+  // network response alone wasn't enough to avoid it). Sidestep the race
+  // entirely by waiting for a known real seeded title's row to actually
+  // render, then clicking THAT row by name — deterministic regardless of
+  // how many stale re-renders happen first.
+  await page.getByText("Mission Item", { exact: true }).click();
+  // The same seed content was deliberately reused for both tenants (real
+  // org, same real mission copy — see the Phase 10 plan and
+  // wordpress/seed-about-content.mjs); the account sees its own
+  // workspace's copy, and .first() keeps this valid if it ever sees both.
+  const knownRow = page.locator("table tbody tr, [role=row]").filter({ hasText: "บริการทางวิชาการ" }).first();
+  await expect(knownRow).toBeVisible({ timeout: 15_000 });
+  await knownRow.click();
+  // EntryEditor tags each field input with data-testid="field-<key>" (the
+  // raw entry key, e.g. ACF's "order") — see components/EntryEditor.tsx.
+  await expect(page.getByTestId("field-order")).toBeVisible({ timeout: 10_000 });
+}
+
 test.describe("WebX Studio round trip (WordPress engine)", () => {
   test.skip(!WP_ADMIN_APP_PASSWORD, "WP_ADMIN_APP_PASSWORD not set — see e2e/README.md");
 
   test("editing a Mission Item's Order field in WebX Studio persists to WordPress", async ({ page, request }) => {
-    await page.goto(WEBX_STUDIO + "/login");
-    await page.getByRole("tab", { name: "WordPress" }).click();
-    await page.getByPlaceholder("org-editor").fill(WP_ADMIN_USER);
-    await page.getByPlaceholder("xxxx xxxx xxxx xxxx").fill(WP_ADMIN_APP_PASSWORD);
-    await page.getByRole("button", { name: "Sign in" }).click();
-
-    await expect(page).toHaveURL(/\/dashboard/, { timeout: 15_000 });
-
-    await page.goto(WEBX_STUDIO + "/content");
-    // Selecting a content type in the sidebar re-fetches its entries
-    // asynchronously and the table can briefly still show the PREVIOUSLY
-    // selected type's rows (observed: clicking a row right after selecting
-    // "Mission Item" sometimes opened a leftover "Post" row instead, which
-    // 404'd when the editor tried to load it as a mission-item — a real
-    // ContentBrowser race, not just test timing, since waiting for the
-    // network response alone wasn't enough to avoid it). Sidestep the race
-    // entirely by waiting for a known real seeded title's row to actually
-    // render, then clicking THAT row by name — deterministic regardless of
-    // how many stale re-renders happen first.
-    await page.getByText("Mission Item", { exact: true }).click();
-    // The same seed content was deliberately reused for both tenants (real
-    // org, same real mission copy — see the Phase 10 plan and
-    // wordpress/seed-about-content.mjs); the account sees its own
-    // workspace's copy, and .first() keeps this valid if it ever sees both.
-    const knownRow = page.locator("table tbody tr, [role=row]").filter({ hasText: "บริการทางวิชาการ" }).first();
-    await expect(knownRow).toBeVisible({ timeout: 15_000 });
-    await knownRow.click();
-    // EntryEditor tags each field input with data-testid="field-<key>" (the
-    // raw entry key, e.g. ACF's "order") — see components/EntryEditor.tsx.
+    await signIn(page);
+    await openMissionItem(page);
     const orderInput = page.getByTestId("field-order");
-    await expect(orderInput).toBeVisible({ timeout: 10_000 });
     // Next dev mode runs React StrictMode, which double-invokes EntryEditor's
     // fetch-on-mount effect; each load used to call setFields(), so an edit
     // typed between the first and the second was put back to server truth
@@ -87,5 +96,18 @@ test.describe("WebX Studio round trip (WordPress engine)", () => {
       headers: { Authorization: auth, "Content-Type": "application/json" },
       data: { acf: { order: Number(original) || 0 } },
     });
+  });
+
+  // WordPress keeps an excerpt only for a post type that has one. A Mission Item, like the other About-page types, has a title and
+  // a body (wordpress/mu-plugins/custom-post-types.php); an excerpt sent for it is taken and not kept (the conformance suite's
+  // WordPress run shows that). An editor offering an Excerpt field for it lost what was typed there on save, with "saved" shown.
+  test("a Mission Item's editor offers its body and no excerpt, which WordPress has no place for", async ({ page }) => {
+    await signIn(page);
+    await openMissionItem(page);
+    // each field sits in a wrapper tagged data-testid="fld-<key>"
+    const offered = await page.locator('[data-testid^="fld-"]').evaluateAll((els) => els.map((el) => (el.getAttribute("data-testid") || "").slice("fld-".length)));
+    console.log(`the Mission Item editor offers: ${offered.join(", ")}`);
+    expect(offered, "its body is what WordPress keeps for it").toContain("content");
+    expect(offered, "WordPress keeps no excerpt for a Mission Item, so text typed there would be lost on save").not.toContain("excerpt");
   });
 });
