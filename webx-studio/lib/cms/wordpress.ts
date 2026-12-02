@@ -78,7 +78,8 @@ function decryptPiiFields(uid: string, entry: any): any {
 //
 // `text` is which of WordPress's own text fields the type has, as its
 // registration gives them (`supports` in custom-post-types.php and
-// public-forms-post-types.php; WordPress's own for post and page): an
+// public-forms-post-types.php; WordPress's own, in the version the image
+// pins, for post and page, which both have an excerpt in 7.1): an
 // excerpt, and a body (`content`, a type with an `editor`). WordPress's
 // answer has no `excerpt` for a type with none and no `content` for one
 // with no editor, and it takes either in a write without keeping it, so a
@@ -97,7 +98,7 @@ const POST_TYPES: Record<string, { restBase: string; name: string; text: TextFie
   // native `page` type (rest base "pages") for hero/About narrative prose.
   "wp:faq": { restBase: "faq", name: "FAQ", text: TITLE_BODY_EXCERPT },
   "wp:resource": { restBase: "resource", name: "Resource", text: TITLE_BODY_EXCERPT },
-  "wp:page": { restBase: "pages", name: "Page", text: TITLE_BODY },
+  "wp:page": { restBase: "pages", name: "Page", text: TITLE_BODY_EXCERPT },
   // Phase 10 — the About page's remaining structured sections, each its own
   // repeatable post type (see custom-post-types.php's comment for why —
   // ACF free has no Repeater field, so "one entry per item" reuses this
