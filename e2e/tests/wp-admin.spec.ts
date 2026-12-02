@@ -51,17 +51,28 @@ test.describe("WordPress admin direct edit", () => {
     // replacing it visually with a TinyMCE iframe — so it exists in the DOM
     // but isn't fill()-able until "Text" (now "Code") mode is selected. A click
     // on that tab before the editor has finished loading is lost (seen in CI's
-    // e2e-full-stack: "Visual" still pressed, the textarea still hidden), so it
-    // is clicked again until the textarea shows.
+    // e2e-full-stack: "Visual" still pressed, the textarea still hidden), or undone
+    // when TinyMCE finishes starting (the textarea showed, then was hidden again and
+    // the fill timed out), so the editor is waited for before the tab is clicked,
+    // and the click and the fill are tried again together if the textarea goes away.
     const contentLocator = page.locator("#content");
-    const codeMode = () => expect(async () => {
+    const codeMode = async () => {
+      // "html-active" when WordPress opened the editor on its Code tab already (the user's last choice), else TinyMCE has started
+      await page.waitForFunction(() => {
+        const wrap = document.querySelector("#wp-content-wrap");
+        return Boolean(wrap?.classList.contains("html-active") || (window as any).tinyMCE?.get?.("content")?.initialized);
+      }, null, { timeout: 30_000 });
       if (!(await contentLocator.isVisible())) await page.locator("#content-html").click();
-      await expect(contentLocator).toBeVisible({ timeout: 2_000 });
-    }).toPass({ timeout: 20_000 });
+      await expect(page.locator("#wp-content-wrap")).toHaveClass(/html-active/, { timeout: 5_000 });
+    };
+    const writeContent = (text: string) => expect(async () => {
+      await codeMode();
+      await contentLocator.fill(text, { timeout: 3_000 });
+    }).toPass({ timeout: 40_000 });
     await codeMode();
     const original = await contentLocator.inputValue();
     const marker = " [e2e-check]";
-    await contentLocator.fill(original + marker);
+    await writeContent(original + marker);
 
     await page.getByRole("button", { name: "Update" }).first().click();
     await expect(page.locator(".notice-success, #message.updated")).toBeVisible({ timeout: 10_000 });
@@ -80,8 +91,7 @@ test.describe("WordPress admin direct edit", () => {
 
     // Restore, so re-runs stay idempotent.
     await page.goto(WORDPRESS_URL + `/wp-admin/post.php?post=${postId}&action=edit`);
-    await codeMode();
-    await contentLocator.fill(original);
+    await writeContent(original);
     await page.getByRole("button", { name: "Update" }).first().click();
     await expect(page.locator(".notice-success, #message.updated")).toBeVisible({ timeout: 10_000 });
   });
