@@ -101,7 +101,9 @@ test.describe("WebX Studio round trip (WordPress engine)", () => {
   // WordPress keeps an excerpt only for a post type that has one. A Mission Item, like the other About-page types, has a title and
   // a body (wordpress/mu-plugins/custom-post-types.php); an excerpt sent for it is taken and not kept (the conformance suite's
   // WordPress run shows that). An editor offering an Excerpt field for it lost what was typed there on save, with "saved" shown.
-  test("a Mission Item's editor offers its body and no excerpt, which WordPress has no place for", async ({ page }) => {
+  // The same went for the Tenant key field: the workspace's key is the WordPress adapter's own (derived from the entry's wtenant
+  // term, and checked by governance), not a field WordPress stores.
+  test("a Mission Item's editor offers what WordPress keeps for it: its body, and no excerpt or tenant key", async ({ page }) => {
     await signIn(page);
     await openMissionItem(page);
     // each field sits in a wrapper tagged data-testid="fld-<key>"
@@ -109,5 +111,6 @@ test.describe("WebX Studio round trip (WordPress engine)", () => {
     console.log(`the Mission Item editor offers: ${offered.join(", ")}`);
     expect(offered, "its body is what WordPress keeps for it").toContain("content");
     expect(offered, "WordPress keeps no excerpt for a Mission Item, so text typed there would be lost on save").not.toContain("excerpt");
+    expect(offered, "the workspace's key is not stored by WordPress, so text typed there would be lost on save").not.toContain("tenantKey");
   });
 });

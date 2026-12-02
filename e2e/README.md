@@ -51,7 +51,7 @@ npm run test:studio
 
 Logs into WebX Studio with the WordPress engine, opens a Mission Item (a Phase 10 ACF-backed content type), edits its numeric `Order` field, saves, then verifies the change via a direct WordPress REST fetch — and restores the original value afterward so re-runs stay idempotent.
 
-A second check opens the same Mission Item and lists the fields its editor offers: its body (`content`) and no `excerpt`. WordPress keeps an excerpt only for a post type that has one (Mission Item, Timeline Event, Org Unit and Document have none), and takes one sent for the others without keeping it, so an Excerpt field there lost what was typed in it on save.
+A second check opens the same Mission Item and lists the fields its editor offers: its body (`content`), and no `excerpt` or `tenantKey`. WordPress keeps an excerpt only for a post type that has one (Mission Item, Timeline Event, Org Unit and Document have none), and takes one sent for the others without keeping it, so an Excerpt field there lost what was typed in it on save. `tenantKey` is the workspace's key, which the WordPress adapter derives from the entry's tenant term and governance checks; WordPress does not store it, so a Tenant key field lost what was typed in it too.
 
 The WordPress user it signs in as (`WP_ADMIN_USER`, default `wpadmin`) must be on a WordPress workspace's roster, such as `orst-editor` with the e-mail `orst-editor@orst.local` that Strapi's seed lists for `orst`. Studio shows a WordPress session only its own workspace's content, and none to a user whose workspace does not resolve, which includes WordPress's own administrator. The Mission Items come from `wordpress/seed-about-content.mjs`.
 

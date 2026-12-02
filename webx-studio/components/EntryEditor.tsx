@@ -9,8 +9,8 @@ import MediaLibrary from "./MediaLibrary";
 import DatasetTable, { type DsField, type DsRow } from "./DatasetTable";
 import { useAgentContext } from "./agent/useAgentContext";
 import type { AgentProposal } from "@/lib/agent/types";
+import { editorFields, SYS, type EditorField } from "@/lib/editorFields";
 
-type Kind = "input" | "textarea" | "rich";
 // `agentPrev` is set the moment the WebX Agent patches this field (either
 // directly via write_draft_fields at "draft"+ level, or by the user hitting
 // Apply on a "fields" proposal card at "suggest" level) and holds whatever
@@ -18,14 +18,7 @@ type Kind = "input" | "textarea" | "rich";
 // just clears the marker (the new value already counts as a normal unsaved
 // edit via value!==initial, same as any manual typing, so Save picks it up
 // unchanged either way).
-type Field = { key: string; value: string; initial: string; kind: Kind; agentPrev?: string };
-
-const SYS = new Set([
-  "id", "documentId", "createdAt", "updatedAt", "publishedAt", "locale", "status",
-  "createdBy", "updatedBy", "localizations", "strapi_stage", "strapi_assignee",
-]);
-const RICH = new Set(["body", "content", "contentHtml"]);
-const LONG = new Set(["excerpt", "description", "answer", "summary", "detail"]);
+type Field = EditorField & { agentPrev?: string };
 
 function labelize(k: string) {
   return k.replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^\w/, (c) => c.toUpperCase());
@@ -45,9 +38,11 @@ const AI_ACTIONS: { id: string; instr: string }[] = [
 ];
 
 export default function EntryEditor({
-  uid, docId, locale, typeName, mediaKeys, onClose, onSaved,
+  uid, docId, locale, typeName, mediaKeys, declaresTenantKey, onClose, onSaved,
 }: {
   uid: string; docId: string; locale?: string; typeName: string; mediaKeys?: string[];
+  /** Whether the content type has a `tenantKey` attribute of its own (see lib/editorFields.ts); it is not offered otherwise. */
+  declaresTenantKey?: boolean;
   onClose: () => void; onSaved: () => void;
 }) {
   const { t, lang } = useLang();
@@ -95,18 +90,7 @@ export default function EntryEditor({
       try {
         const e: any = await cms.entries.get(uid, docId, locOpt);
         if (stale()) return;
-        const fs: Field[] = Object.keys(e)
-          .filter((k) => !SYS.has(k) && (typeof e[k] === "string" || typeof e[k] === "number" || (RICH.has(k) && e[k] == null)))
-          .slice(0, 12)
-          .map((k) => {
-            // Phase 10 — ACF number fields (year/order/etc, see wordpress.ts's
-            // normalizePost) round-trip as plain JS numbers; editing them as
-            // text is fine since WP/ACF coerces a numeric string back on save.
-            const v = typeof e[k] === "number" ? String(e[k]) : typeof e[k] === "string" ? (e[k] as string) : "";
-            const kind: Kind = RICH.has(k) ? "rich" : (LONG.has(k) || v.length > 100 || v.includes("\n")) ? "textarea" : "input";
-            return { key: k, value: v, initial: v, kind };
-          });
-        fs.sort((a, b) => ["input", "textarea", "rich"].indexOf(a.kind) - ["input", "textarea", "rich"].indexOf(b.kind));
+        const fs: Field[] = editorFields(e, { declaresTenantKey });
         setFields(fs);
         // media + relations (arrays of records). Every schema-declared media
         // key gets its own uploader — even when empty (new entries) — not
@@ -162,7 +146,7 @@ export default function EntryEditor({
       }
       finally { if (!stale()) setLoading(false); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uid, docId, locale]);
+  }, [uid, docId, locale, declaresTenantKey]);
 
   useEffect(() => {
     load();

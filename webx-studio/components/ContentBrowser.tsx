@@ -244,6 +244,7 @@ export default function ContentBrowser() {
         <EntryEditor
           uid={current.uid} docId={editing.docId} locale={editing.locale} typeName={current.name}
           mediaKeys={Object.entries(schemas[current.uid] || {}).filter(([, a]: any) => a?.type === "media" && a?.multiple !== true).map(([k]) => k)}
+          declaresTenantKey={Boolean(schemas[current.uid]?.tenantKey)}
           onClose={() => setEditing(null)} onSaved={() => loadEntries(current.uid, opts)}
         />
       )}
