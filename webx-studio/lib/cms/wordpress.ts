@@ -2,9 +2,9 @@
 // narrow in Phase 2 (native `post` only) to prove the CmsAdapter contract
 // against a structurally different engine; Phase 8 adds two real custom post
 // types (service, publication — see POST_TYPES below) for tenants whose
-// content genuinely needs them. Still no ACF/meta-field support — every
-// registered type shares the same title/excerpt/content shape as a plain
-// post, deliberately, so normalizePost needs no per-type variants.
+// content genuinely needs them. Every registered type has WordPress's own
+// title and, of its excerpt and body (`content`), the ones its registration
+// gives it (POST_TYPES); Phase 10 adds ACF fields on top.
 //
 // Two real shape differences worth calling out, both handled here so nothing
 // upstream (governance.ts, the 21 UI components) needs to know about them:
@@ -72,47 +72,72 @@ function decryptPiiFields(uid: string, entry: any): any {
 
 // Phase 8 — was hardcoded to exactly one type (wp:post); services and
 // publications for the new ORST/RoyalSociety tenants are real WordPress
-// custom post types (same shape as native posts — title/excerpt/content —
-// so normalizePost below needs no per-type variants), registered via the
-// custom-post-types mu-plugin. Every method below resolves its uid through
-// this registry instead of a single hardcoded REST path.
-const POST_TYPES: Record<string, { restBase: string; name: string }> = {
-  "wp:post": { restBase: "posts", name: "Post" },
-  "wp:service": { restBase: "service", name: "Service" },
-  "wp:publication": { restBase: "publication", name: "Publication" },
+// custom post types, registered via the custom-post-types mu-plugin. Every
+// method below resolves its uid through this registry instead of a single
+// hardcoded REST path.
+//
+// `text` is which of WordPress's own text fields the type has, as its
+// registration gives them (`supports` in custom-post-types.php and
+// public-forms-post-types.php; WordPress's own for post and page): an
+// excerpt, and a body (`content`, a type with an `editor`). WordPress's
+// answer has no `excerpt` for a type with none and no `content` for one
+// with no editor, and it takes either in a write without keeping it, so a
+// field the type does not have, offered to an editor, lost what was typed
+// there on save with "saved" shown. The conformance suite's WordPress run
+// checks this table against WordPress's own schema.
+type TextFields = { excerpt: boolean; content: boolean };
+const TITLE_BODY_EXCERPT: TextFields = { excerpt: true, content: true };
+const TITLE_BODY: TextFields = { excerpt: false, content: true };
+const TITLE_ONLY: TextFields = { excerpt: false, content: false };
+const POST_TYPES: Record<string, { restBase: string; name: string; text: TextFields }> = {
+  "wp:post": { restBase: "posts", name: "Post", text: TITLE_BODY_EXCERPT },
+  "wp:service": { restBase: "service", name: "Service", text: TITLE_BODY_EXCERPT },
+  "wp:publication": { restBase: "publication", name: "Publication", text: TITLE_BODY_EXCERPT },
   // Phase 9 — faq/resource are new custom post types; page reuses WP's
   // native `page` type (rest base "pages") for hero/About narrative prose.
-  "wp:faq": { restBase: "faq", name: "FAQ" },
-  "wp:resource": { restBase: "resource", name: "Resource" },
-  "wp:page": { restBase: "pages", name: "Page" },
+  "wp:faq": { restBase: "faq", name: "FAQ", text: TITLE_BODY_EXCERPT },
+  "wp:resource": { restBase: "resource", name: "Resource", text: TITLE_BODY_EXCERPT },
+  "wp:page": { restBase: "pages", name: "Page", text: TITLE_BODY },
   // Phase 10 — the About page's remaining structured sections, each its own
   // repeatable post type (see custom-post-types.php's comment for why —
   // ACF free has no Repeater field, so "one entry per item" reuses this
   // exact proven pattern instead).
-  "wp:timeline": { restBase: "timeline-event", name: "Timeline Event" },
-  "wp:mission": { restBase: "mission-item", name: "Mission Item" },
-  "wp:org-unit": { restBase: "org-unit", name: "Org Unit" },
-  "wp:document": { restBase: "document", name: "Document" },
+  "wp:timeline": { restBase: "timeline-event", name: "Timeline Event", text: TITLE_BODY },
+  "wp:mission": { restBase: "mission-item", name: "Mission Item", text: TITLE_BODY },
+  "wp:org-unit": { restBase: "org-unit", name: "Org Unit", text: TITLE_BODY },
+  "wp:document": { restBase: "document", name: "Document", text: TITLE_BODY },
   // Phase 3 gap — event/member exist as real WP post types (see
   // custom-post-types.php) but were never registered here, so webx-studio's
   // generic content browser couldn't manage them. Closed in passing while
   // adding Phase 7's own new types below (same one-line-per-type cost).
-  "wp:event": { restBase: "event", name: "Event" },
-  "wp:member": { restBase: "member", name: "Member" },
+  "wp:event": { restBase: "event", name: "Event", text: TITLE_BODY_EXCERPT },
+  "wp:member": { restBase: "member", name: "Member", text: TITLE_BODY_EXCERPT },
   // Phase 7 — native WordPress polls/complaints/applications/breaking-news,
   // replacing the Strapi-backed shared-service layer these previously ran
   // on for orst/royalsociety (see wordpress/mu-plugins/public-forms-*.php).
-  "wp:poll": { restBase: "poll", name: "Poll" },
-  "wp:complaint": { restBase: "complaint", name: "Complaint" },
-  "wp:contact-message": { restBase: "contact-message", name: "Contact Message" },
-  "wp:job": { restBase: "job", name: "Job" },
-  "wp:application": { restBase: "application", name: "Application" },
-  "wp:breaking-news": { restBase: "breaking-news", name: "Breaking News Alert" },
+  "wp:poll": { restBase: "poll", name: "Poll", text: TITLE_ONLY },
+  "wp:complaint": { restBase: "complaint", name: "Complaint", text: TITLE_ONLY },
+  "wp:contact-message": { restBase: "contact-message", name: "Contact Message", text: TITLE_ONLY },
+  "wp:job": { restBase: "job", name: "Job", text: TITLE_ONLY },
+  "wp:application": { restBase: "application", name: "Application", text: TITLE_ONLY },
+  "wp:breaking-news": { restBase: "breaking-news", name: "Breaking News Alert", text: TITLE_ONLY },
 };
-function resolvePostType(uid: string): { restBase: string; name: string } {
+function resolvePostType(uid: string): { restBase: string; name: string; text: TextFields } {
   const t = POST_TYPES[uid];
   if (!t) throw new CmsError("WordPress adapter does not support " + uid, 400);
   return t;
+}
+
+/** Refuses text for a field the type has none of. WordPress takes such a field in a write (answering 200 or 201) and keeps
+ * nothing, so whoever wrote one, an editor on a page from before this check or the agent on a guess, would be told it was saved. */
+function refuseUnkept(uid: string, data: Record<string, any>, verb: "create" | "update"): void {
+  const { name, text } = resolvePostType(uid);
+  for (const field of ["excerpt", "content"] as const) {
+    const v = data?.[field];
+    if (!text[field] && v != null && v !== "") {
+      throw new CmsError(`${verb} failed: WordPress has no "${field}" for a ${name}, so it would be dropped`, 400);
+    }
+  }
 }
 
 // Phase 10 — which uids carry ACF field groups, and which top-level data
@@ -174,11 +199,13 @@ const ACF_JSON_FIELDS: Record<string, string[]> = {
   "wp:application": ["extra"],
 };
 
-/** The ACF field names a WordPress post type carries, and which of them hold
- * JSON — for the agent's get_content_type_schema. Null for an unknown uid. */
-export function wordpressFieldNames(uid: string): { acf: string[]; json: string[] } | null {
-  if (!POST_TYPES[uid]) return null;
-  return { acf: ACF_FIELDS[uid] || [], json: ACF_JSON_FIELDS[uid] || [] };
+/** The ACF field names a WordPress post type carries, which of them hold
+ * JSON, and which of WordPress's own text fields it has (an excerpt, a body)
+ * — for the agent's get_content_type_schema. Null for an unknown uid. */
+export function wordpressFieldNames(uid: string): ({ acf: string[]; json: string[] } & TextFields) | null {
+  const t = POST_TYPES[uid];
+  if (!t) return null;
+  return { acf: ACF_FIELDS[uid] || [], json: ACF_JSON_FIELDS[uid] || [], ...t.text };
 }
 
 function encodeJsonFields(uid: string, data: Record<string, any>): Record<string, any> {
@@ -284,6 +311,7 @@ export async function ensureWtenantTerm(key: string): Promise<void> {
 function normalizePost(p: any, terms?: typeof wtenantCache, uid?: string): any {
   const published = p.status === "publish";
   const wtenantId: number | undefined = Array.isArray(p.wtenant) ? p.wtenant[0] : undefined;
+  const text = (uid && POST_TYPES[uid]?.text) || TITLE_BODY_EXCERPT; // a uid this adapter does not know gets both, as it did
   return decryptPiiFields(uid || "", decodeJsonFields(uid || "", {
     // Phase 10 — spread ACF values in first so the fixed fields below always
     // win on key collision, and so EntryEditor's plain value-shape heuristic
@@ -294,8 +322,9 @@ function normalizePost(p: any, terms?: typeof wtenantCache, uid?: string): any {
     id: p.id,
     documentId: String(p.id),
     title: richText(p.title),
-    excerpt: richText(p.excerpt),
-    content: richText(p.content),
+    // only the text WordPress keeps for the type: the entry editor offers every text field an entry has
+    ...(text.excerpt ? { excerpt: richText(p.excerpt) } : {}),
+    ...(text.content ? { content: richText(p.content) } : {}),
     status: published ? "published" : "draft",
     publishedAt: published ? p.date : null,
     createdAt: p.date,
@@ -398,6 +427,7 @@ export const wordpressAdapter: CmsAdapter = {
     },
     async create<T = any>(uid: string, data: Record<string, any>): Promise<T> {
       const { restBase } = resolvePostType(uid);
+      refuseUnkept(uid, data, "create");
       const terms = await wtenantTerms();
       const body = splitAcfFields(uid, encodeJsonFields(uid, tenantKeyToWtenant(data, terms)));
       const r = await fetch(BASE + "/wp/v2/" + restBase, {
@@ -409,6 +439,7 @@ export const wordpressAdapter: CmsAdapter = {
     },
     async update<T = any>(uid: string, id: string, data: Record<string, any>): Promise<T> {
       const { restBase } = resolvePostType(uid);
+      refuseUnkept(uid, data, "update");
       const terms = await wtenantTerms();
       const body = splitAcfFields(uid, encodeJsonFields(uid, tenantKeyToWtenant(data, terms)));
       const r = await fetch(BASE + "/wp/v2/" + restBase + "/" + encodeURIComponent(id), {

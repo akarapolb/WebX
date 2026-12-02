@@ -25,7 +25,8 @@ import assert from "node:assert/strict";
 import { conformanceSuite, PNG_1X1 } from "./suite";
 import type { Side } from "./suite";
 import type { CmsAdapter } from "../../lib/cms/types";
-import { wordpressAdapter } from "../../lib/cms/wordpress";
+import { CmsError } from "../../lib/cms/types";
+import { wordpressAdapter, wordpressFieldNames } from "../../lib/cms/wordpress";
 import { wordpressLogin } from "../../lib/wordpress";
 import { withServiceToken } from "../../lib/strapi";
 
@@ -157,16 +158,20 @@ describe("WordPress media: an image stays in its uploader's tenant", {
   });
 });
 
-// WordPress only (the shared suite has no way to ask): WordPress keeps an excerpt only for a post type that has one. A timeline
-// event has a title and a body, and an excerpt sent with one is taken, answered with 201, and not kept: text an editor typed into
-// an Excerpt field for it was lost on save, with nothing to say so. Studio therefore offers no excerpt for a type that has none
-// (lib/cms/wordpress.ts, POST_TYPES).
-describe("WordPress: an excerpt for a type that has none", {
+// WordPress only (the shared suite has no way to ask): WordPress keeps an excerpt only for a post type that has one, and a body
+// only for one with an editor. A timeline event has a title and a body, and an excerpt sent with one is taken, answered with 201,
+// and not kept: text an editor typed into an Excerpt field for it was lost on save, with nothing to say so. Studio therefore
+// gives an entry only the text fields its type has, and refuses text for the others (lib/cms/wordpress.ts, POST_TYPES).
+describe("WordPress: the text fields a type has", {
   skip: configured ? undefined : "needs a live WordPress",
 }, () => {
-  it("is taken with the rest of the request and not kept", async () => {
-    const auth = "Basic " + Buffer.from(`${env("CONFORMANCE_WP_MAIN_USER")}:${env("CONFORMANCE_WP_MAIN_APP_PASSWORD")}`).toString("base64");
-    const headers = { Authorization: auth, "Content-Type": "application/json" };
+  const auth = () => "Basic " + Buffer.from(`${env("CONFORMANCE_WP_MAIN_USER")}:${env("CONFORMANCE_WP_MAIN_APP_PASSWORD")}`).toString("base64");
+  before(async () => {
+    tokens.main ??= await login(env("CONFORMANCE_WP_MAIN_USER"), env("CONFORMANCE_WP_MAIN_APP_PASSWORD"));
+  });
+
+  it("an excerpt for a type with none is taken with the rest of the request and not kept", async () => {
+    const headers = { Authorization: auth(), "Content-Type": "application/json" };
     const run = `confwp${Date.now().toString(36)}`;
     const made = await fetch(`${url}/wp/v2/timeline-event`, {
       method: "POST", headers,
@@ -176,11 +181,46 @@ describe("WordPress: an excerpt for a type that has none", {
     const post = await made.json();
     try {
       assert.equal("excerpt" in post, false, "its answer has no excerpt");
-      const again = await (await fetch(`${url}/wp/v2/timeline-event/${post.id}?context=edit`, { headers: { Authorization: auth } })).json();
+      const again = await (await fetch(`${url}/wp/v2/timeline-event/${post.id}?context=edit`, { headers: { Authorization: auth() } })).json();
       assert.equal("excerpt" in again, false, "and it is not there when the post is read back");
       assert.equal(again.content?.raw, "<p>the body</p>", "the body, which the type does have, was kept");
     } finally {
-      await fetch(`${url}/wp/v2/timeline-event/${post.id}?force=true`, { method: "DELETE", headers: { Authorization: auth } }).catch(() => {});
+      await fetch(`${url}/wp/v2/timeline-event/${post.id}?force=true`, { method: "DELETE", headers: { Authorization: auth() } }).catch(() => {});
+    }
+  });
+
+  it("Studio's table of which types have an excerpt and a body is WordPress's own", async () => {
+    // WordPress describes its REST API on OPTIONS: the schema has an `excerpt` property only for a type that supports excerpts and
+    // a `content` one only for a type with an editor, which is also what decides whether a write of either is kept
+    const types = await wordpressAdapter.schema.listContentTypes();
+    assert.ok(types.length > 0, "the adapter lists its types");
+    const studio: Record<string, { excerpt: boolean; content: boolean }> = {};
+    const wordpress: typeof studio = {};
+    for (const t of types) {
+      const names = wordpressFieldNames(t.uid)!;
+      studio[t.uid] = { excerpt: names.excerpt, content: names.content };
+      const r = await fetch(`${url}/wp/v2/${t.api}`, { method: "OPTIONS", headers: { Authorization: auth() } });
+      assert.equal(r.status, 200, `${t.uid}: WordPress describes /wp/v2/${t.api}`);
+      const properties = ((await r.json()) as any).schema?.properties ?? {};
+      wordpress[t.uid] = { excerpt: "excerpt" in properties, content: "content" in properties };
+    }
+    assert.deepEqual(studio, wordpress);
+  });
+
+  it("an entry offers the text WordPress keeps for its type, and a write of the rest is refused", async () => {
+    const run = `confwp${Date.now().toString(36)}`;
+    const as = <T>(fn: () => Promise<T>) => withServiceToken(tokens.main!, fn);
+    const adapter = scoped(MAIN);
+    const made: any = await as(() => adapter.entries.create("wp:timeline", { title: `${run}-text`, content: "<p>the body</p>" }));
+    try {
+      const got: any = await as(() => adapter.entries.get("wp:timeline", made.documentId));
+      assert.equal("excerpt" in got, false, "a timeline event has no excerpt, so the editor is not offered one");
+      assert.equal(got.content, "<p>the body</p>", "its body is kept, and offered");
+      const refused: any = await as(() => adapter.entries.update("wp:timeline", made.documentId, { excerpt: "an excerpt" })).then(() => null, (e) => e);
+      assert.ok(refused instanceof CmsError && refused.status === 400, `an excerpt for it is refused, got ${String(refused)}`);
+      assert.equal((await as(() => adapter.entries.get<any>("wp:timeline", made.documentId))).content, "<p>the body</p>", "and what was there is untouched");
+    } finally {
+      await as(() => adapter.entries.remove("wp:timeline", made.documentId)).catch(() => {});
     }
   });
 });

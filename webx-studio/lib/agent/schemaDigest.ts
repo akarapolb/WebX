@@ -108,13 +108,15 @@ export function digestContentType(
   return { uid: ct.uid, name: ct.name, fields, localized: ct.localized === true };
 }
 
-/** Strapi-shaped attributes for a WordPress post type, from its ACF field names. */
-export function wordpressAttributes(acfFields: string[], jsonFields: string[]): Record<string, any> {
-  const attrs: Record<string, any> = {
-    title: { type: "string", required: true },
-    excerpt: { type: "text" },
-    content: { type: "html" },
-  };
+/** Strapi-shaped attributes for a WordPress post type, from its ACF field names and which of WordPress's own text fields it
+ * has (an excerpt, a body: both unless `text` says otherwise). A field the type has none of is left out, as WordPress would
+ * drop what the agent wrote to it. */
+export function wordpressAttributes(
+  acfFields: string[], jsonFields: string[], text: { excerpt: boolean; content: boolean } = { excerpt: true, content: true },
+): Record<string, any> {
+  const attrs: Record<string, any> = { title: { type: "string", required: true } };
+  if (text.excerpt) attrs.excerpt = { type: "text" };
+  if (text.content) attrs.content = { type: "html" };
   for (const f of acfFields) attrs[f] = jsonFields.includes(f) ? { type: "json" } : { type: "string" };
   return attrs;
 }

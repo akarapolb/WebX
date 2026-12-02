@@ -1347,7 +1347,7 @@ export async function getContentTypeSchema(uid: string): Promise<ContentTypeSche
   let attributes = info.attributes;
   if (engine === "wordpress") {
     const names = wordpressFieldNames(uid);
-    attributes = wordpressAttributes(names?.acf ?? [], names?.json ?? []);
+    attributes = wordpressAttributes(names?.acf ?? [], names?.json ?? [], names ?? undefined);
   }
 
   const hidden: string[] = [];
