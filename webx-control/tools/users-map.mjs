@@ -15,9 +15,22 @@
 // operator names one (`promote`, "tenant:email").
 //
 // What webx-control would refuse is refused here first (`valid`), so a copy whose dry run passes does not stop half-way.
+//
+// A WordPress workspace's people (tenant.engine "wordpress": ORST, the Royal Society) sign in to Studio today with their WordPress
+// login and an application password; WordPress gives Studio their e-mail, and the workspace is the one whose roster (adminEmails,
+// in Strapi's registry) lists it. So their memberships come from WordPress's accounts (`wordpressUsers`), each with its WordPress
+// role: administrator -> admin, editor -> editor, author and contributor -> author, subscriber -> viewer, any other a viewer
+// (reported). The service users (`isServiceAccount`: svc-<key>, WORDPRESS_SCHEDULER_USERNAME, WEBX_WP_SERVICE_ACCOUNTS) are not
+// people and are skipped; an account on no WordPress workspace's roster is reported, not copied (an administrator among them is one
+// Studio lets in unscoped today: making one a super admin here is left to the operator). A person with accounts on both engines is
+// one record, each workspace with its own engine's role; when only their Strapi account is inactive or blocked, the record keeps
+// the WordPress workspaces (where they still sign in) and leaves out Strapi's. Someone on a WordPress workspace's roster with only a
+// Strapi account is not made a member of it (they cannot work in it today), and is reported. Without `wordpressUsers` the WordPress
+// workspaces are not spoken for (`spokenFor`): none of their memberships is decided here, and that is reported.
 
 export const BASE_ROLES = ["admin", "editor", "author", "viewer"];
 const FROM_STRAPI = { "strapi-super-admin": "admin", "strapi-editor": "editor", "strapi-author": "author" };
+const FROM_WORDPRESS = { administrator: "admin", editor: "editor", author: "author", contributor: "author", subscriber: "viewer" };
 const RANK = { admin: 3, editor: 2, author: 1, viewer: 0 };
 const lower = (s) => String(s ?? "").trim().toLowerCase();
 const bytes = (s) => Buffer.byteLength(String(s), "utf8");
@@ -70,12 +83,30 @@ export function baseRole(roles) {
   return best ?? "viewer";
 }
 
+/** The base role a WordPress account gets (its roles are slugs: ["editor"]): the highest they map to; any other role, or none, is
+ *  a viewer. */
+export function wordpressRole(roles) {
+  let best = null;
+  for (const r of roles || []) {
+    const b = FROM_WORDPRESS[lower(r)] ?? "viewer";
+    if (best === null || RANK[b] > RANK[best]) best = b;
+  }
+  return best ?? "viewer";
+}
+
+const isWordPress = (t) => t?.engine === "wordpress";
+
 /**
  * @param strapiUsers Strapi's admin users ({email, firstname, lastname, isActive, blocked, roles: [{code, name}]})
- * @param tenants Strapi's tenants ({key, adminEmails, customRoleAssignments})
+ * @param tenants Strapi's tenants ({key, engine, adminEmails, customRoleAssignments})
  * @param opts.promote ["tenant:email", ...]: members made admin of that workspace
  * @param opts.customRoles Strapi's custom roles ({tenantKey, roleKey}), to report assignments to a role that does not exist
- * @returns {users: [{email, body}], report: [{tenantKey, members, admins, losing, promoted, noAdmin}], notes: [string], blocking: [string]}
+ * @param opts.wordpressUsers WordPress's users ({id, username, name, email, roles: ["editor"]}, as /wp/v2/users?context=edit gives
+ *   them), the people of the WordPress workspaces; leave it out when WordPress is not read, and those workspaces are not spoken for
+ * @param opts.isServiceAccount (login) => true for a WordPress service user, which is not a person and is skipped
+ * @returns {users: [{email, body}], report: [{tenantKey, members, admins, losing, promoted, noAdmin}], notes: [string],
+ *   blocking: [string], spokenFor: [tenantKey]: the workspaces whose memberships these users' records decide,
+ *   wordpress: {read, copied, service, unlisted: [string]} | null}
  */
 export function mapUsers(strapiUsers, tenants, opts = {}) {
   const notes = [];
@@ -91,6 +122,54 @@ export function mapUsers(strapiUsers, tenants, opts = {}) {
     if (!valid.tenant(t.key)) blocking.push(`workspace key "${t.key}" is not one webx-control accepts (2 to 32 of a-z, 0-9 and -)`);
   }
   const roleKeys = new Set((opts.customRoles || []).map((r) => `${r.tenantKey}\u0000${r.roleKey}`));
+  const listedOn = (t, email) => (Array.isArray(t.adminEmails) ? t.adminEmails : []).some((x) => lower(x) === email);
+  /** a membership of `t`, with its custom role and a promotion */
+  const membership = (t, email, role) => {
+    const assigned = Object.entries(t.customRoleAssignments || {}).find(([k]) => lower(k) === email)?.[1] ?? null;
+    const customRole = assigned ? String(assigned) : null;
+    if (customRole && !valid.customRoleKey(customRole)) blocking.push(`${email} in ${t.key}: custom role key "${customRole}" is not one webx-control accepts`);
+    if (customRole && opts.customRoles && !roleKeys.has(`${t.key}\u0000${customRole}`)) {
+      notes.push(`${email} in ${t.key}: custom role "${customRole}" does not exist; it allows no content until it does (as in Studio)`);
+    }
+    const promoted = promote.get(t.key)?.has(email) ?? false;
+    return { tenantKey: t.key, role: promoted ? "admin" : role, customRole };
+  };
+
+  // WordPress's accounts, by e-mail: the people of the WordPress workspaces whose rosters list them
+  const wpGiven = Array.isArray(opts.wordpressUsers);
+  const spoken = tenants.filter((t) => wpGiven || !isWordPress(t));
+  const wpKeys = tenants.filter(isWordPress).map((t) => t.key);
+  if (!wpGiven && wpKeys.length) {
+    notes.push(`the people of the WordPress workspaces (${wpKeys.join(", ")}) were not copied, and what webx-control holds for them is left as it is: give WORDPRESS_URL, WP_USER and WP_APP_PASSWORD to copy them`);
+  }
+  const wp = new Map(); // email -> {login, name, role, workspaces}
+  const wordpress = wpGiven ? { read: 0, copied: 0, service: 0, unlisted: [] } : null;
+  if (wpGiven) {
+    const isService = opts.isServiceAccount || (() => false);
+    for (const u of opts.wordpressUsers) {
+      wordpress.read++;
+      const login = String(u.username ?? u.slug ?? u.id ?? "");
+      if (isService(login)) { wordpress.service++; continue; }
+      const email = lower(u.email);
+      const roles = (Array.isArray(u.roles) ? u.roles : []).map(String);
+      if (!email) { notes.push(`WordPress user ${login} has no e-mail: not copied`); continue; }
+      if (wp.has(email)) { notes.push(`${email} is in WordPress twice (${wp.get(email).login}, ${login}): the first is used`); continue; }
+      const workspaces = tenants.filter((t) => isWordPress(t) && listedOn(t, email));
+      if (!workspaces.length) {
+        const elsewhere = tenants.filter((t) => listedOn(t, email)).map((t) => t.key);
+        const why = elsewhere.length ? `: on the roster of ${elsewhere.join(", ")} only, which do${elsewhere.length === 1 ? "es" : ""} not run on WordPress`
+          : roles.some((r) => lower(r) === "administrator") ? ": a WordPress administrator, whom Studio lets in unscoped today; not made a super admin here (do that by hand if they should stay one)" : "";
+        wordpress.unlisted.push(`${login} <${email}> (${roles.join(", ") || "no role"})${why}`);
+        continue;
+      }
+      if (!valid.email(email)) { blocking.push(`${email} (WordPress user ${login}): not an e-mail address webx-control accepts`); continue; }
+      for (const r of roles) if (!FROM_WORDPRESS[lower(r)]) notes.push(`${email}: WordPress role "${r}" has no base role, read as viewer`);
+      if (!roles.length) notes.push(`${email}: has no role on the WordPress site, read as viewer`);
+      wp.set(email, { login, name: u.name ? String(u.name) : null, role: wordpressRole(roles), workspaces });
+    }
+    wordpress.copied = wp.size;
+  }
+
   const users = [];
   const seen = new Set();
   for (const u of strapiUsers) {
@@ -106,23 +185,42 @@ export function mapUsers(strapiUsers, tenants, opts = {}) {
       if (!FROM_STRAPI[r.code]) notes.push(`${email}: Strapi role "${r.name ?? r.code}" has no base role, read as viewer`);
     }
     const memberships = [];
-    for (const t of tenants) {
-      const listed = (Array.isArray(t.adminEmails) ? t.adminEmails : []).some((x) => lower(x) === email);
-      if (!listed) continue;
-      const assigned = Object.entries(t.customRoleAssignments || {}).find(([k]) => lower(k) === email)?.[1] ?? null;
-      const customRole = assigned ? String(assigned) : null;
-      if (customRole && !valid.customRoleKey(customRole)) blocking.push(`${email} in ${t.key}: custom role key "${customRole}" is not one webx-control accepts`);
-      if (customRole && opts.customRoles && !roleKeys.has(`${t.key}\u0000${customRole}`)) {
-        notes.push(`${email} in ${t.key}: custom role "${customRole}" does not exist; it allows no content until it does (as in Studio)`);
+    for (const t of spoken) {
+      if (!listedOn(t, email)) continue;
+      if (isWordPress(t)) {
+        // a WordPress workspace's people are WordPress's accounts (below): with a Strapi account only, one cannot work in it today
+        if (!wp.has(email)) notes.push(`${email} is on the roster of ${t.key}, a WordPress workspace, with no WordPress account: not made a member of it`);
+        continue;
       }
-      const promoted = promote.get(t.key)?.has(email) ?? false;
-      memberships.push({ tenantKey: t.key, role: promoted ? "admin" : role, customRole });
+      memberships.push(membership(t, email, role));
     }
     const full = [u.firstname, u.lastname].filter(Boolean).join(" ") || null;
     const name = fitName(full);
     if (name !== full) notes.push(`${email}: the name is longer than webx-control keeps (200 bytes) and was cut`);
     const disabled = u.isActive === false || u.blocked === true;
-    users.push({ email, body: { name, disabled, superAdmin: isSuper && memberships.length === 0, memberships } });
+    // unscoped in Studio only when no workspace's roster lists them, a WordPress one included
+    users.push({ email, body: { name, disabled, superAdmin: isSuper && !tenants.some((t) => listedOn(t, email)), memberships } });
+  }
+  // the WordPress workspaces' people: added to the record of someone Strapi has too, else a record of their own
+  for (const [email, p] of wp) {
+    const memberships = p.workspaces.map((t) => membership(t, email, p.role));
+    const have = users.find((x) => x.email === email);
+    if (!have) {
+      const name = fitName(p.name);
+      if (name !== p.name) notes.push(`${email}: the name is longer than webx-control keeps (200 bytes) and was cut`);
+      users.push({ email, body: { name, disabled: false, superAdmin: false, memberships } });
+      continue;
+    }
+    if (have.body.disabled) {
+      // the Strapi account is inactive or blocked, the WordPress one signs in: the WordPress workspaces only
+      const left = have.body.memberships.map((m) => m.tenantKey);
+      notes.push(`${email}: the Strapi account is inactive or blocked${left.length ? `, so ${left.join(", ")} ${left.length === 1 ? "is" : "are"} left out` : ""}; the WordPress workspaces (${p.workspaces.map((t) => t.key).join(", ")}) are kept, where the WordPress account still signs in`);
+      have.body.memberships = [];
+      have.body.disabled = false;
+    }
+    have.body.memberships.push(...memberships);
+    have.body.superAdmin = false;
+    if (!have.body.name && p.name) have.body.name = fitName(p.name);
   }
   // the people a promotion names have to be members of that workspace
   for (const [t, emails] of promote) {
@@ -150,7 +248,7 @@ export function mapUsers(strapiUsers, tenants, opts = {}) {
     }
     report.push({ tenantKey: t.key, members: inIt.length, admins, losing, promoted, noAdmin });
   }
-  return { users, report, notes, blocking };
+  return { users, report, notes, blocking, spokenFor: spoken.map((t) => t.key), wordpress };
 }
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;

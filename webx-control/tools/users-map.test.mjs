@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { baseRole, mapUsers, mapWorkspace, valid } from "./users-map.mjs";
+import { baseRole, mapUsers, mapWorkspace, valid, wordpressRole } from "./users-map.mjs";
+import { serviceAccounts } from "./retire-legacy.mjs";
 
 const tenants = [
   { key: "dga", adminEmails: ["Ann@Example.org", "bob@example.org", "sue@example.org"], customRoleAssignments: { "ANN@example.org": "reviewer" } },
@@ -158,4 +159,99 @@ test("which providers, keys and addresses control takes", () => {
   for (const bad of ["@b.co", "a@b", "a@.b.co", "a@b.co.", "a b@c.co", ""]) assert.ok(!valid.email(bad), bad);
   for (const ok of ["reviewer", "ผู้ตรวจ", "team-2"]) assert.ok(valid.customRoleKey(ok), ok);
   for (const bad of ["", "Reviewer", "a b", "x".repeat(65)]) assert.ok(!valid.customRoleKey(bad), bad);
+});
+
+// The WordPress workspaces' people (ORST, the Royal Society): WordPress's accounts on the workspace's roster, with their WordPress role
+const orst = { key: "orst", engine: "wordpress", adminEmails: ["wanda@example.org", "ann@example.org", "Carl@Example.org", "sam@example.org", "sue@example.org", "svc-orst@svc.webx.internal"], customRoleAssignments: { "sam@example.org": "translator" } };
+const royal = { key: "royalsociety", engine: "wordpress", adminEmails: ["shop@example.org", "ann@example.org"] };
+const dgaS = { key: "dga", engine: "strapi", adminEmails: ["ann@example.org", "sue@example.org", "bob@example.org"] };
+const wpUsers = [
+  { id: 1, username: "wanda", name: "Wanda", email: "wanda@example.org", roles: ["administrator"] },
+  { id: 2, username: "ann-wp", name: "Ann (WP)", email: "ANN@example.org", roles: ["author"] },
+  { id: 3, username: "carl", name: "Carl", email: "carl@example.org", roles: ["contributor"] },
+  { id: 4, username: "sam", name: "Sam", email: "sam@example.org", roles: ["subscriber"] },
+  { id: 5, username: "shop", name: "Shop", email: "shop@example.org", roles: ["shop_manager"] },
+  { id: 6, username: "nobody", name: "Nobody", email: "nobody@example.org", roles: ["editor"] },
+  { id: 7, username: "boss", name: "Boss", email: "boss@example.org", roles: ["administrator"] },
+  { id: 8, username: "svc-orst", name: "Service", email: "svc-orst@svc.webx.internal", roles: ["editor"] },
+  { id: 9, username: "scheduler", name: "Scheduler", email: "scheduler@example.org", roles: ["editor"] },
+  { id: 10, username: "bob-wp", name: "Bob", email: "bob@example.org", roles: ["editor"] },
+];
+const strapiPeople = [
+  { email: "ann@example.org", firstname: "Ann", isActive: true, roles: [editor] },
+  { email: "sue@example.org", firstname: "Sue", isActive: true, roles: [sup] },
+  { email: "bob@example.org", firstname: "Bob", isActive: false, roles: [editor] },
+];
+const isService = serviceAccounts({ WORDPRESS_SCHEDULER_USERNAME: "scheduler" }).wordpress;
+const byEmail = (users, e) => users.find((u) => u.email === e);
+
+test("a WordPress role becomes a base role: the highest one, and any other is a viewer", () => {
+  assert.equal(wordpressRole(["administrator"]), "admin");
+  assert.equal(wordpressRole(["editor"]), "editor");
+  assert.equal(wordpressRole(["author"]), "author");
+  assert.equal(wordpressRole(["contributor"]), "author");
+  assert.equal(wordpressRole(["subscriber"]), "viewer");
+  assert.equal(wordpressRole(["shop_manager"]), "viewer");
+  assert.equal(wordpressRole(["subscriber", "Editor"]), "editor");
+  assert.equal(wordpressRole([]), "viewer");
+});
+
+test("without WordPress's users the WordPress workspaces are not spoken for, and that is said", () => {
+  const { users, notes, spokenFor, wordpress, report } = mapUsers(strapiPeople, [dgaS, orst, royal]);
+  assert.deepEqual(spokenFor, ["dga"]);
+  assert.equal(wordpress, null);
+  assert.deepEqual(byEmail(users, "ann@example.org").body.memberships, [{ tenantKey: "dga", role: "editor", customRole: null }], "no membership of a WordPress workspace is made from Strapi");
+  assert.equal(byEmail(users, "sue@example.org").body.superAdmin, false, "a Strapi super admin on a roster is not unscoped, a WordPress workspace's roster included");
+  assert.ok(notes.some((n) => n.includes("the people of the WordPress workspaces (orst, royalsociety) were not copied") && n.includes("WORDPRESS_URL, WP_USER and WP_APP_PASSWORD")));
+  assert.deepEqual(report.map((r) => r.tenantKey), ["dga"]);
+});
+
+test("with WordPress's users, each WordPress workspace's people are copied with their WordPress role there", () => {
+  const { users, notes, blocking, spokenFor, wordpress } = mapUsers(strapiPeople, [dgaS, orst, royal], { wordpressUsers: wpUsers, isServiceAccount: isService, promote: ["royalsociety:shop@example.org"] });
+  assert.deepEqual(blocking, []);
+  assert.deepEqual(spokenFor, ["dga", "orst", "royalsociety"]);
+  assert.deepEqual(byEmail(users, "wanda@example.org").body, { name: "Wanda", disabled: false, superAdmin: false, memberships: [{ tenantKey: "orst", role: "admin", customRole: null }] });
+  assert.deepEqual(byEmail(users, "carl@example.org").body.memberships, [{ tenantKey: "orst", role: "author", customRole: null }], "a contributor is an author; the roster's case does not matter");
+  assert.deepEqual(byEmail(users, "sam@example.org").body.memberships, [{ tenantKey: "orst", role: "viewer", customRole: "translator" }], "a subscriber is a viewer, with the workspace's custom role");
+  assert.deepEqual(byEmail(users, "shop@example.org").body.memberships, [{ tenantKey: "royalsociety", role: "admin", customRole: null }], "promoted");
+  assert.ok(notes.some((n) => n.includes('shop@example.org: WordPress role "shop_manager" has no base role, read as viewer')));
+  // one person on both engines: one record, each workspace with its own engine's role
+  assert.deepEqual(byEmail(users, "ann@example.org").body, { name: "Ann", disabled: false, superAdmin: false, memberships: [{ tenantKey: "dga", role: "editor", customRole: null }, { tenantKey: "orst", role: "author", customRole: null }, { tenantKey: "royalsociety", role: "author", customRole: null }] });
+  assert.equal(users.filter((u) => u.email === "ann@example.org").length, 1);
+  // on a WordPress workspace's roster with a Strapi account only: not a member there, and said
+  assert.deepEqual(byEmail(users, "sue@example.org").body.memberships, [{ tenantKey: "dga", role: "admin", customRole: null }]);
+  assert.ok(notes.some((n) => n.includes("sue@example.org is on the roster of orst, a WordPress workspace, with no WordPress account")));
+  // the service users are not people, and the rest are listed
+  assert.deepEqual(wordpress, { read: 10, copied: 5, service: 2, unlisted: [
+    "nobody <nobody@example.org> (editor)",
+    "boss <boss@example.org> (administrator): a WordPress administrator, whom Studio lets in unscoped today; not made a super admin here (do that by hand if they should stay one)",
+    "bob-wp <bob@example.org> (editor): on the roster of dga only, which does not run on WordPress",
+  ] });
+  assert.equal(byEmail(users, "svc-orst@svc.webx.internal"), undefined);
+  assert.equal(byEmail(users, "nobody@example.org"), undefined);
+  assert.equal(byEmail(users, "bob@example.org").body.disabled, true, "on no WordPress roster: Strapi's inactive account decides, as before");
+});
+
+test("someone whose Strapi account is inactive but whose WordPress account signs in keeps the WordPress workspaces only", () => {
+  const ts = [dgaS, { ...orst, adminEmails: [...orst.adminEmails, "bob@example.org"] }, royal];
+  const { users, notes } = mapUsers(strapiPeople, ts, { wordpressUsers: wpUsers, isServiceAccount: isService, promote: ["royalsociety:shop@example.org"] });
+  assert.deepEqual(byEmail(users, "bob@example.org").body, { name: "Bob", disabled: false, superAdmin: false, memberships: [{ tenantKey: "orst", role: "editor", customRole: null }] });
+  assert.ok(notes.some((n) => n.includes("bob@example.org: the Strapi account is inactive or blocked, so dga is left out; the WordPress workspaces (orst) are kept")));
+  // without WordPress's users the same person is disabled, as before
+  assert.equal(byEmail(mapUsers(strapiPeople, ts).users, "bob@example.org").body.disabled, true);
+});
+
+test("a WordPress workspace with no administrator on its roster stops the copy until one is promoted", () => {
+  const { blocking, report } = mapUsers([], [orst, royal], { wordpressUsers: wpUsers, isServiceAccount: isService });
+  assert.deepEqual(report.find((r) => r.tenantKey === "orst").admins, ["wanda@example.org"]);
+  assert.equal(blocking.length, 1);
+  assert.match(blocking[0], /^royalsociety would have no admin.*--promote royalsociety:<email> \(today's: ann@example\.org, shop@example\.org\)/);
+});
+
+test("what webx-control would refuse of a WordPress account on a roster stops the copy; one on no roster is only listed", () => {
+  const odd = [{ id: 1, username: "x", email: "not-an-email", roles: ["editor"] }, { id: 2, username: "y", email: "bad address@example.org", roles: ["editor"] }, { id: 3, username: "z", roles: ["editor"] }];
+  const r = mapUsers([], [{ key: "orst", engine: "wordpress", adminEmails: ["bad address@example.org", "q@example.org"] }], { wordpressUsers: odd });
+  assert.deepEqual(r.blocking.filter((b) => b.includes("not an e-mail address")), ["bad address@example.org (WordPress user y): not an e-mail address webx-control accepts"]);
+  assert.deepEqual(r.wordpress.unlisted, ["x <not-an-email> (editor)"]);
+  assert.ok(r.notes.includes("WordPress user z has no e-mail: not copied"));
 });
