@@ -2,11 +2,14 @@
 // the control plane (docs/target-architecture.md, track C5): the counts the engine already holds, and the counts
 // webx-control's POST /api/search-stats/log has taken since. A query can be in both, so unlike the consent log (a list of
 // events) these are added up per workspace, language and query: counts are summed, and the newer row's result count and time
-// win. Nothing is copied between the two sources.
+// win. Before Strapi's copies are switched off (WEBX_CONTROL_OWNS=1) its counts are also merged into the control plane's
+// (webx-control/tools/migrate-records.mjs --types search-stat), which keeps the part that came that way apart: while Strapi's
+// own counts are read, the control plane is asked for its counts without that part (exceptEngineCopies), so no search is
+// counted twice; once Strapi is no longer read, for all of them.
 //
 // No "server-only" import: it is plain code, so tests can load it.
 import type { EntryList, EntryQuery } from "./types";
-import { compare, firstRows, type ListFn } from "./consent-merge";
+import { compare, exceptEngineCopies, firstRows, type ListFn } from "./consent-merge";
 
 type Row = Record<string, any>;
 
@@ -14,10 +17,12 @@ type Row = Record<string, any>;
  * rarely typed queries is left out, which a "top searches" view does not miss. */
 export const READ_DEPTH = 1000;
 
-/** The filters the control plane's search statistics understand; the engine's `tenant.key` is replaced by the workspace key. */
+/** The filters the control plane's search statistics understand; the engine's `tenant.key` is replaced by the workspace key, and
+ * while Strapi's counts are read the part of the control plane's that was copied from Strapi is left out. */
 export function controlStatQuery(query: EntryQuery | undefined, tenantKey: string | null): EntryQuery {
   const filter = (query?.filter || []).filter((f) => (f.field === "locale" && f.op === "eq") || (f.field === "query" && f.op === "contains"));
   if (tenantKey) filter.push({ field: "tenantKey", op: "eq", value: tenantKey });
+  filter.push(...exceptEngineCopies());
   return { ...query, filter };
 }
 

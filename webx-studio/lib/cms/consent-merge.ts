@@ -1,8 +1,10 @@
 // The Cookie Consent page reads the visitors' cookie choices from two places while the public site moves from the
 // content engine to the control plane (docs/target-architecture.md, track C5): the rows the engine already holds, and
-// the rows webx-control's POST /api/consent-logs has taken since. Nothing is copied between them, so old evidence stays
-// where it was and a deployment can switch the public site over at any moment. This merges the two lists, newest first
-// (or by whatever the query sorts on), and pages the result as one.
+// the rows webx-control's POST /api/consent-logs has taken since. Old evidence stays where it was, so a deployment can
+// switch the public site over at any moment. This merges the two lists, newest first (or by whatever the query sorts on),
+// and pages the result as one. Before Strapi's copies are switched off (WEBX_CONTROL_OWNS=1), its choices are also copied
+// into the control plane (webx-control/tools/migrate-records.mjs --types consent-log), each copy marked as one: the list
+// leaves the marked rows out while it reads Strapi's own (exceptEngineCopies), and reads them once Strapi is no longer read.
 //
 // No "server-only" import: it is plain code, so tests can load it.
 import type { EntryList, EntryQuery } from "./types";
@@ -48,6 +50,13 @@ export async function firstRows<T>(list: ListFn<T>, q: EntryQuery, need: number)
 export function engineCopiesOff(env: Record<string, string | undefined> = process.env): boolean {
   return env.WEBX_CONTROL_OWNS === "1";
 }
+
+/** The filter that leaves out the control plane's copies of Strapi's rows (`engineCopy: "strapi"`, webx-control's records.rs, set
+ * by the migration tools on a row whose original Strapi keeps): while Strapi's own rows are read next to the control plane's, a
+ * copy would be shown, or counted, twice. None once Strapi's copies are switched off: the control plane is then read alone. */
+export function exceptEngineCopies(env: Record<string, string | undefined> = process.env): { field: string; op: "ne"; value: string }[] {
+  return engineCopiesOff(env) ? [] : [{ field: "engineCopy", op: "ne", value: "strapi" }];
+}
 const NONE = async () => ({ data: [], total: 0, pageCount: 0 });
 
 export async function mergedList<T extends Row>(own: ListFn<T>, control: ListFn<T>, query?: EntryQuery): Promise<EntryList<T>> {
@@ -77,6 +86,8 @@ export function scopedControlQuery(query: EntryQuery | undefined, tenantKey: str
   return { ...query, filter };
 }
 
+/** The query for the control plane's cookie choices: scoped as above, and without the copies of Strapi's while Strapi's are read. */
 export function controlConsentQuery(query: EntryQuery | undefined, tenantKey: string | null): EntryQuery {
-  return scopedControlQuery(query, tenantKey, CONTROL_FILTER_FIELDS);
+  const q = scopedControlQuery(query, tenantKey, CONTROL_FILTER_FIELDS);
+  return { ...q, filter: [...(q.filter || []), ...exceptEngineCopies()] };
 }

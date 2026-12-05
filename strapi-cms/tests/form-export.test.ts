@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { controlRecords, type ControlConfig } from '../src/utils/control-plane';
+import { controlConsent, controlForms, controlRecords, type ControlConfig } from '../src/utils/control-plane';
 import { CONTROL_COLLECTION, controlRow, engineRow, mergeExportRows } from '../src/utils/form-export';
 
 const seen: { url: string; auth: string | undefined }[] = [];
@@ -63,7 +63,7 @@ test('the control plane is read a page at a time, for one workspace, newest firs
   assert.equal(seen.length, 3, '500 + 500 + 200');
   const u = new URL(seen[0].url, 'http://x');
   assert.equal(u.pathname, '/internal/records/complaint');
-  assert.equal(u.searchParams.get('filter'), 'tenantKey:eq:dga');
+  assert.deepEqual(u.searchParams.getAll('filter'), ['engineCopy:ne:strapi', 'tenantKey:eq:dga'], "without the copies of rows Strapi still has: the sheet lists those from Strapi's own table");
   assert.equal(u.searchParams.get('sort'), 'createdAt:desc');
   assert.ok(seen.every((s) => s.auth === 'Bearer svc'));
 });
@@ -72,7 +72,7 @@ test('all workspaces are read when none is named, and the limit cuts the list', 
   total = 700; seen.length = 0;
   const rows = await controlRecords(cfg, 'contact-message', { limit: 600 });
   assert.equal(rows.length, 600);
-  assert.equal(new URL(seen[0].url, 'http://x').searchParams.get('filter'), null);
+  assert.deepEqual(new URL(seen[0].url, 'http://x').searchParams.getAll('filter'), ['engineCopy:ne:strapi'], 'no workspace filter, and still without the copies');
   assert.equal(new URL(seen[0].url, 'http://x').pathname, '/internal/records/contact-message');
 });
 
@@ -80,6 +80,22 @@ test('a collection with nothing in it is an empty list', async () => {
   total = 0; seen.length = 0;
   assert.deepEqual(await controlRecords(cfg, 'registration', { tenantKey: 'pea', limit: 10 }), []);
   assert.equal(seen.length, 1);
+});
+
+// The analytics screens add the control plane's counts to Strapi's own (src/api/analytics): what the migration tools copied
+// from Strapi, and Strapi still counts in its tables, is marked there and left out
+test("the analytics summaries ask without the copies of Strapi's rows", async () => {
+  total = 0; seen.length = 0; status = 200;
+  await controlForms(cfg, { tenantKey: 'dga', from: '2026-11-01T00:00:00.000Z', before: '2026-12-01T00:00:00.000Z' });
+  await controlConsent(cfg, {});
+  const [forms, consent] = seen.map((s) => new URL(s.url, 'http://x'));
+  assert.equal(forms.pathname, '/internal/forms/summary');
+  assert.equal(forms.searchParams.get('exceptEngineCopies'), 'strapi');
+  assert.equal(forms.searchParams.get('tenant'), 'dga');
+  assert.equal(forms.searchParams.get('before'), '2026-12-01T00:00:00.000Z');
+  assert.equal(consent.pathname, '/internal/consent/summary');
+  assert.equal(consent.searchParams.get('exceptEngineCopies'), 'strapi');
+  assert.equal(consent.searchParams.get('tenant'), null);
 });
 
 test('a control plane that cannot be read is an error, never a shorter list', async () => {

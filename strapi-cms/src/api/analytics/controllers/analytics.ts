@@ -2,8 +2,9 @@ import { fetchGa4Metrics } from '../../../utils/ga4';
 import { controlConfig, controlAudit, controlConsent, controlForms } from '../../../utils/control-plane';
 
 // When Studio's audit log and the public site's cookie choices live in the WebX control plane (webx-control), the
-// dashboard reads them from there: see utils/control-plane.ts. Cookie choices are read from BOTH (the control plane's
-// are added to Strapi's own, which stay where they were); the audit log from the control plane alone, as Studio does.
+// dashboard reads them from there: see utils/control-plane.ts. Cookie choices and form submissions are read from BOTH (the
+// control plane's are added to Strapi's own, which stay where they were, leaving out the control plane's copies of Strapi's
+// rows, which the migration tools mark: nothing is counted twice); the audit log from the control plane alone, as Studio does.
 // A control plane that cannot be reached is logged and left out, so the dashboard still loads.
 const warn = (what: string) => (e: any) => {
   (global as any).strapi?.log?.warn(`analytics: ${what} from the control plane left out: ${e?.message || e}`);

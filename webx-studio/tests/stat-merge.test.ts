@@ -8,6 +8,8 @@ import type { EntryQuery } from "../lib/cms/types";
 
 type Row = { documentId: string; query: string; locale?: string; count: number; results?: number; zeroCount?: number; lastAt?: string; tenantKey?: string };
 const T1 = "2026-11-20T10:00:00.000Z", T2 = "2026-11-25T10:00:00.000Z";
+/** The part of the control plane's counts copied from Strapi, left out while Strapi's own are read (WEBX_CONTROL_OWNS is not set here) */
+const NO_COPIES = { field: "engineCopy", op: "ne", value: "strapi" };
 const row = (documentId: string, query: string, count: number, extra: Partial<Row> = {}): Row => ({ documentId, query, locale: "th", count, results: 1, zeroCount: 0, lastAt: T1, ...extra });
 
 function source(all: Row[], limit = 100) {
@@ -88,13 +90,16 @@ describe("mergedStats", () => {
 describe("controlStatQuery", () => {
   it("keeps the filters the control plane understands and scopes by workspace key instead of the engine's relation", () => {
     const q = controlStatQuery({ sort: "count:DESC", pageSize: 500, filter: [{ field: "tenant.key", op: "eq", value: "dga" }, { field: "locale", op: "eq", value: "th" }, { field: "query", op: "contains", value: "tax" }, { field: "count", op: "gte", value: 3 }, { field: "tenantKey", op: "eq", value: "dga" }] }, "pea");
-    assert.deepEqual(q.filter, [{ field: "locale", op: "eq", value: "th" }, { field: "query", op: "contains", value: "tax" }, { field: "tenantKey", op: "eq", value: "pea" }], "a client-supplied workspace cannot widen the scope");
+    assert.deepEqual(q.filter, [{ field: "locale", op: "eq", value: "th" }, { field: "query", op: "contains", value: "tax" }, { field: "tenantKey", op: "eq", value: "pea" }, NO_COPIES], "a client-supplied workspace cannot widen the scope");
     assert.equal(q.sort, "count:DESC");
     assert.equal(q.pageSize, 500);
   });
   it("adds no workspace filter when none applies", () => {
-    assert.deepEqual(controlStatQuery({ filter: [{ field: "locale", op: "eq", value: "en" }] }, null).filter, [{ field: "locale", op: "eq", value: "en" }]);
-    assert.deepEqual(controlStatQuery(undefined, null).filter, []);
+    assert.deepEqual(controlStatQuery({ filter: [{ field: "locale", op: "eq", value: "en" }] }, null).filter, [{ field: "locale", op: "eq", value: "en" }, NO_COPIES]);
+    assert.deepEqual(controlStatQuery(undefined, null).filter, [NO_COPIES]);
+  });
+  it("asks for the counts without what was copied from Strapi while Strapi's own are added, and a caller cannot ask otherwise", () => {
+    assert.deepEqual(controlStatQuery({ filter: [{ field: "engineCopy", op: "eq", value: "strapi" }] }, "dga").filter, [{ field: "tenantKey", op: "eq", value: "dga" }, NO_COPIES]);
   });
 });
 

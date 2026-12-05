@@ -8,6 +8,8 @@ import { CONTROL_READ_COLLECTIONS, CONTROL_RECORD_COLLECTIONS, createControlReco
 import { CmsError, type EntryQuery } from "../lib/cms/types";
 
 type Row = { documentId: string; createdAt: string; action?: string };
+/** The control plane's copies of Strapi's choices, left out while Strapi's own are read (WEBX_CONTROL_OWNS is not set here) */
+const NO_COPIES = { field: "engineCopy", op: "ne", value: "strapi" };
 const at = (n: number) => new Date(Date.UTC(2026, 10, 1) + n * 60_000).toISOString();
 const rows = (prefix: string, minutes: number[]): Row[] => minutes.map((m, i) => ({ documentId: `${prefix}${i}`, createdAt: at(m) }));
 
@@ -90,16 +92,19 @@ describe("mergedList", () => {
 describe("controlConsentQuery", () => {
   it("scopes the control plane's rows by workspace key and keeps only the filters it understands", () => {
     const q = controlConsentQuery({ sort: "createdAt:DESC", page: 2, pageSize: 50, filter: [{ field: "tenant.id", op: "eq", value: 9 }, { field: "tenantKey", op: "eq", value: "dga" }, { field: "createdAt", op: "gte", value: "2026-11-01T00:00:00.000Z" }] }, "pea");
-    assert.deepEqual(q.filter, [{ field: "createdAt", op: "gte", value: "2026-11-01T00:00:00.000Z" }, { field: "tenantKey", op: "eq", value: "pea" }], "the relation filter is dropped and a client-supplied workspace cannot widen the scope");
+    assert.deepEqual(q.filter, [{ field: "createdAt", op: "gte", value: "2026-11-01T00:00:00.000Z" }, { field: "tenantKey", op: "eq", value: "pea" }, NO_COPIES], "the relation filter is dropped and a client-supplied workspace cannot widen the scope");
     assert.equal(q.sort, "createdAt:DESC");
     assert.equal(q.page, 2);
   });
   it("adds no workspace filter for an unscoped caller", () => {
-    assert.deepEqual(controlConsentQuery({ filter: [{ field: "action", op: "eq", value: "reject" }] }, null).filter, [{ field: "action", op: "eq", value: "reject" }]);
-    assert.deepEqual(controlConsentQuery(undefined, null).filter, []);
+    assert.deepEqual(controlConsentQuery({ filter: [{ field: "action", op: "eq", value: "reject" }] }, null).filter, [{ field: "action", op: "eq", value: "reject" }, NO_COPIES]);
+    assert.deepEqual(controlConsentQuery(undefined, null).filter, [NO_COPIES]);
   });
   it("drops a client-supplied workspace filter even for an unscoped caller", () => {
-    assert.deepEqual(controlConsentQuery({ filter: [{ field: "tenantKey", op: "eq", value: "dga" }] }, null).filter, []);
+    assert.deepEqual(controlConsentQuery({ filter: [{ field: "tenantKey", op: "eq", value: "dga" }] }, null).filter, [NO_COPIES]);
+  });
+  it("leaves out the copies of Strapi's choices while Strapi's own are listed, and a caller cannot ask for them", () => {
+    assert.deepEqual(controlConsentQuery({ filter: [{ field: "engineCopy", op: "eq", value: "strapi" }] }, "dga").filter, [{ field: "tenantKey", op: "eq", value: "dga" }, NO_COPIES]);
   });
 });
 
