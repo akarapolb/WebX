@@ -124,6 +124,11 @@ const strapi = new Service("strapi", {
     PII_ENCRYPTION_KEY: S.pii, STRAPI_SCHEDULER_PASSWORD: S.scheduler, WEBX_INTERNAL_SECRET: S.internal,
     DGA_EDITOR_PASSWORD: S.dgaEditor, PEA_EDITOR_PASSWORD: S.peaEditor,
     MFA_ENABLED: "false", STRAPI_TELEMETRY_DISABLED: "true", WEBX_PUBLIC_SITE_ORIGINS: "",
+    // Every tool run signs in to Strapi once, and here they all sign in as one account (the scheduler's, which Studio signs in as
+    // too), minutes apart: Strapi's own limit (config/admin.ts, 20 sign-ins per account and address in 10 minutes) refused the
+    // run's 21st. The rehearsal does in minutes what an operator does over days; the live Strapi keeps its limit (the runbook says
+    // what to do on a 429). Studio's own limits are raised the same way below.
+    ADMIN_LOGIN_RATE_LIMIT_MAX: "1000",
   },
   cleared: STRAPI_SWITCHES,
   ready: () => answers(`${STRAPI}/api/tenants/keys`, (s) => s === 200),

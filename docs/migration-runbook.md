@@ -45,6 +45,9 @@ These are the live run's alone; the rehearsal stands them in or shortens them.
 - **An operator's accounts:** a Strapi Super Admin of the operator's own (`STRAPI_OPERATOR_EMAIL`, `STRAPI_OPERATOR_PASSWORD`; the tools
   also read it as `STRAPI_ADMIN_EMAIL` and `STRAPI_ADMIN_PASSWORD`), and a WordPress administrator's application password
   (`WORDPRESS_OPERATOR_USER`, `WORDPRESS_OPERATOR_APP_PASSWORD`, and `WP_USER`, `WP_APP_PASSWORD` for `migrate-wp-forms.mjs`), over HTTPS.
+  Never the scheduler's account: each tool run signs in to Strapi once, and Strapi allows 20 sign-ins per account and address in 10
+  minutes (`ADMIN_LOGIN_RATE_LIMIT_MAX`), so runs in quick succession as the scheduler would lock Studio's own sign-ins out too. A tool
+  that stops with `429 Too many requests` has changed nothing: wait out the 10 minutes and run it again. Keep the limit as it is.
 - **Each workspace's organisation provider:** register Studio's callback, `https://<studio>/api/auth/sso/callback/<key>`, before the
   workspace goes to `both` (phase 7).
 - **The staff privacy notice** gets its line before a workspace switches (rule R11 in c4-identity-plan.md: sign-in rows in the audit log
