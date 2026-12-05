@@ -4,7 +4,8 @@
 // page versions and the agent's threads move as they are; reviews and releases carry a `tenant` relation in Strapi and the
 // control plane keeps the workspace's key instead. With --types: C3's rest, and C5's cookie choices (cut as a new one is, marked
 // as Strapi's copies), search statistics (merged once, a rerun adding what Strapi counted since, nothing like personal data) and
-// the agent's schedules (kept as they were, never overwritten).
+// the agent's schedules (kept as they were, never overwritten). Menu items have drafts, as in Strapi 5: the content-manager lists
+// the drafts and gives the published versions with status=published, and the published version is what is copied.
 //
 //   node tools/migrate-records-test.mjs [--port 1410]
 //
@@ -51,9 +52,12 @@ const strapiRows = {
   "api::field-policy.field-policy": [
     { id: 1, documentId: "fpl00000000000000000001a", role: "Author", contentType: "api::article.article", hidden: ["seo"], readonly: ["slug"], createdAt: "2026-10-05T01:00:00.000Z", updatedAt: "2026-10-05T01:00:00.000Z" },
   ],
+  // the drafts, as Strapi 5's content-manager lists a type with drafts: publishedAt empty, and each with its status
   "api::menu-item.menu-item": [
-    { id: 1, documentId: "mnu00000000000000000001a", tenant: "dga", label: "บริการ", labelEn: "Services", url: "/services", order: 1, openNewTab: false, megaMenu: null, publishedAt: "2026-10-06T01:00:00.000Z", createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
-    { id: 2, documentId: "mnu00000000000000000002b", tenant: "pea", label: "ข่าว", url: "/news", order: 2, publishedAt: null, createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+    { id: 1, documentId: "mnu00000000000000000001a", tenant: "dga", label: "บริการ", labelEn: "Services", url: "/services", order: 1, openNewTab: false, megaMenu: null, publishedAt: null, status: "published", createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+    { id: 2, documentId: "mnu00000000000000000002b", tenant: "pea", label: "ข่าว", url: "/news", order: 2, publishedAt: null, status: "draft", createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+    // published, then changed and not published again
+    { id: 4, documentId: "mnu00000000000000000003c", tenant: "dga", label: "ติดต่อเรา (ใหม่)", url: "/contact-us", order: 3, openNewTab: false, megaMenu: null, publishedAt: null, status: "modified", createdAt: "2026-10-07T01:00:00.000Z", updatedAt: "2026-11-20T01:00:00.000Z" },
   ],
   "api::tenant.tenant": [
     { id: 7, documentId: "tnt00000000000000000007a", key: "dga", name: "DGA", engine: "strapi", plan: "pro", adminEmails: ["editor@dga.local"], features: { agent: { level: "draft" } }, createdAt: "2026-09-01T01:00:00.000Z", updatedAt: "2026-11-01T01:00:00.000Z" },
@@ -82,6 +86,13 @@ const strapiRows = {
     { id: 3, documentId: "sch00000000000000000003c", tenantKey: "dga", ownerEmail: "editor@dga.local", ownerUserId: "u-1", name: "Monthly", template: "digest", recurrence: { freq: "monthly", byMonthDay: 1, hour: 7, minute: 0, tz: "Asia/Bangkok" }, enabled: true, nextRunAt: "2026-12-01T00:00:00.000Z", requiredLevel: "draft", runSeq: 2, createdAt: "2026-10-03T01:00:00.000Z", updatedAt: "2026-11-01T00:00:00.000Z" },
   ],
 };
+// the published versions of a type with drafts (status=published): ids of their own, and the time each was published
+const publishedRows = {
+  "api::menu-item.menu-item": [
+    { id: 3, documentId: "mnu00000000000000000001a", tenant: "dga", label: "บริการ", labelEn: "Services", url: "/services", order: 1, openNewTab: false, megaMenu: null, publishedAt: "2026-10-06T01:00:00.000Z", status: "published", createdAt: "2026-10-06T01:00:00.000Z", updatedAt: "2026-10-06T01:00:00.000Z" },
+    { id: 5, documentId: "mnu00000000000000000003c", tenant: "dga", label: "ติดต่อเรา", url: "/contact", order: 3, openNewTab: false, megaMenu: null, publishedAt: "2026-10-07T01:00:00.000Z", status: "modified", createdAt: "2026-10-07T01:00:00.000Z", updatedAt: "2026-10-07T01:00:00.000Z" },
+  ],
+};
 const broken = new Set();
 const fake = createServer((req, res) => {
   const u = new URL(req.url, "http://x");
@@ -94,7 +105,8 @@ const fake = createServer((req, res) => {
   const uid = decodeURIComponent(m[1]);
   if (broken.has(uid)) return json({ error: "boom" }, 500);
   const tenant = u.searchParams.get("filters[tenant][key][$eq]");
-  const all = strapiRows[uid].filter((r) => (tenant ? r.tenant === tenant : true));
+  const versions = u.searchParams.get("status") === "published" && publishedRows[uid] ? publishedRows[uid] : strapiRows[uid];
+  const all = versions.filter((r) => (tenant ? r.tenant === tenant : true));
   const page = Number(u.searchParams.get("page") || 1), size = Number(u.searchParams.get("pageSize") || 25);
   // a relation comes back as a summary, not a comparable value: the tool must not rely on it
   json({ results: all.slice((page - 1) * size, page * size).map(({ tenant: t, ...r }) => (t === undefined ? r : { ...r, tenant: t ? { count: 1 } : { count: 0 } })), pagination: { page, pageSize: size, pageCount: Math.max(1, Math.ceil(all.length / size)), total: all.length } });
@@ -154,18 +166,22 @@ try {
 
   // C3's rest: only when named, one type or more at a time
   check("without --types, C3's rest stays in Strapi", (await list("field-policy")).length === 0 && (await list("menu-item")).length === 0 && (await list("tenant")).length === 0);
+  const menuDry = await run("--dry-run", "--types", "menu-item");
+  check("a dry run says which menu items have changes not yet published", menuDry.code === 0 && /menu-item: 3 row\(s\) in Strapi, nothing written; 1 had changes not yet published, which were not copied \(publish or discard them in Studio first\)/.test(menuDry.out) && (await list("menu-item")).length === 0, menuDry.out + menuDry.err);
   const later = await run("--types", "field-policy,menu-item,tenant");
-  check("--types moves exactly the types it names", later.code === 0 && /field-policy: read 1: 1 added/.test(later.out) && /menu-item: read 2: 2 added/.test(later.out) && /tenant: read 1: 1 added/.test(later.out) && !/review:/.test(later.out), later.out + later.err);
+  check("--types moves exactly the types it names", later.code === 0 && /field-policy: read 1: 1 added/.test(later.out) && /menu-item: read 3: 3 added, 0 already there; 1 had changes not yet published/.test(later.out) && /tenant: read 1: 1 added/.test(later.out) && !/review:/.test(later.out), later.out + later.err);
   const fp = await read("field-policy", "fpl00000000000000000001a");
   check("a field policy moves as it is", fp && fp.role === "Author" && fp.contentType === "api::article.article" && fp.hidden[0] === "seo" && fp.readonly[0] === "slug", JSON.stringify(fp));
-  const m1 = await read("menu-item", "mnu00000000000000000001a"), m2 = await read("menu-item", "mnu00000000000000000002b");
-  check("a menu item names its workspace by key and keeps whether it is published", m1?.tenantKey === "dga" && m1.publishedAt === "2026-10-06T01:00:00.000Z" && m1.labelEn === "Services" && m2?.tenantKey === "pea" && m2.publishedAt === null, JSON.stringify([m1, m2]));
+  const m1 = await read("menu-item", "mnu00000000000000000001a"), m2 = await read("menu-item", "mnu00000000000000000002b"), m3 = await read("menu-item", "mnu00000000000000000003c");
+  check("a published menu item is copied as published, in its own workspace", m1?.tenantKey === "dga" && m1.publishedAt === "2026-10-06T01:00:00.000Z" && m1.labelEn === "Services" && m1.status === undefined, JSON.stringify(m1));
+  check("one never published is copied as its draft, unpublished", m2?.tenantKey === "pea" && m2.label === "ข่าว" && m2.publishedAt === null, JSON.stringify(m2));
+  check("one changed since it was published is copied as the public sites show it, not as the draft", m3?.tenantKey === "dga" && m3.label === "ติดต่อเรา" && m3.url === "/contact" && m3.publishedAt === "2026-10-07T01:00:00.000Z", JSON.stringify(m3));
   const t7 = await read("tenant", "tnt00000000000000000007a");
   check("a workspace's record keeps Strapi's id, which the engines' content names it by", t7?.strapiId === 7 && t7.key === "dga" && t7.plan === "pro" && t7.features.agent.level === "draft" && t7.adminEmails[0] === "editor@dga.local", JSON.stringify(t7));
   // the public route answers for a registered workspace only (D9)
   await fetch(`${BASE}/admin/tenants/dga`, { method: "PUT", headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, body: JSON.stringify({ engine: "strapi", publicTemplate: "gov-portal" }) });
   const pub = await fetch(`${BASE}/api/menu-items?tenant=dga`).then((r) => r.json());
-  check("the public sites' route gives a workspace's published menu items", pub.data.length === 1 && pub.data[0].label === "บริการ" && (await fetch(`${BASE}/api/menu-items?tenant=nowhere`)).status === 404, JSON.stringify(pub));
+  check("the public sites' route gives a workspace's published menu items", pub.data.map((x) => x.label).join() === "บริการ,ติดต่อเรา" && (await fetch(`${BASE}/api/menu-items?tenant=nowhere`)).status === 404, JSON.stringify(pub));
   check("an unknown type is refused before anything moves", (await run("--types", "menu-items")).code === 2);
 
   // C5: cookie choices, search statistics and schedules, only when named

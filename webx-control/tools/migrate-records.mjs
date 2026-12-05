@@ -21,6 +21,10 @@
 //     node tools/migrate-records.mjs --types field-policy,menu-item,tenant
 // A menu item keeps its publishedAt (the public sites show the published ones), a workspace's record Strapi's id as strapiId (the
 // engines' content names it by that, until C6). Without --types the five types above move, as before.
+// Menu items have drafts in Strapi and one version here. The content-manager lists the drafts (publishedAt empty), so an item
+// with a published version is copied as that version (its fields and publishedAt: the public sites show the same items), and one
+// never published as its draft. An item whose draft has changes not yet published is reported: those changes are not copied, so
+// publish or discard them in Studio before the copy.
 //
 // C5's visitors' rows and the agent's schedules (2026-12-05), also only when named:
 //     node tools/migrate-records.mjs --types consent-log,search-stat     once the public site posts to webx-control (PUBLIC_CONTROL_URL)
@@ -66,6 +70,11 @@ const DROP = new Set(["id", "createdBy", "updatedBy", "publishedAt", "locale", "
 // a release's publishedAt is when it was published, a menu item's whether it is shown, a search's locale its language: fields of
 // the record, not Strapi's
 const KEEP = { "api::release.release": ["publishedAt"], "api::menu-item.menu-item": ["publishedAt"], "api::search-stat.search-stat": ["locale"] };
+// types with drafts in Strapi: the published version is the record (see the header)
+const DRAFTS = new Set(["api::menu-item.menu-item"]);
+// what a draft and its published version are compared on: their own fields, not Strapi's bookkeeping or the relation's summary
+const NOT_COMPARED = new Set(["id", "createdAt", "updatedAt", "publishedAt", "createdBy", "updatedBy", "status", "locale", "localizations", "tenant"]);
+const contentOf = (r) => JSON.stringify(Object.keys(r).filter((k) => !NOT_COMPARED.has(k)).sort().map((k) => [k, r[k] ?? null]));
 // a workspace's record keeps Strapi's id, which the engines' content names it by
 const STRAPI_ID = new Set(["api::tenant.tenant"]);
 // rows Strapi keeps after the copy: marked as copies, so whoever counts Strapi's table next to webx-control's counts them once
@@ -123,10 +132,10 @@ async function main() {
     if (!keys.length) { console.error("Strapi lists no tenants"); return 1; }
   }
 
-  /** a page of rows at a time, of a content type, optionally only one workspace's */
-  async function* pagesOf(uid, tenant) {
+  /** a page of rows at a time, of a content type, optionally only one workspace's, optionally only its published versions */
+  async function* pagesOf(uid, tenant, status) {
     for (let page = 1; ; page++) {
-      const filter = tenant ? `&filters[tenant][key][$eq]=${encodeURIComponent(tenant)}` : "";
+      const filter = (tenant ? `&filters[tenant][key][$eq]=${encodeURIComponent(tenant)}` : "") + (status ? `&status=${status}` : "");
       const r = await plain(`${STRAPI}/content-manager/collection-types/${uid}?page=${page}&pageSize=${PAGE}&sort=id:asc${filter}`, { headers: { Authorization: `Bearer ${jwt}`, ...SECRET } });
       if (!r.ok) throw new Error(`reading page ${page}${tenant ? ` of ${tenant}` : ""}: HTTP ${r.status}`);
       const j = await r.json();
@@ -147,9 +156,17 @@ async function main() {
       if (MARKED.has(uid)) doc.engineCopy = "strapi";
       return doc;
     };
-    let read = 0, unassigned = 0;
+    let read = 0, unassigned = 0, unpublished = 0;
     const tally = {}, refused = [];
     const seen = new Set();
+    // a type with drafts: its published versions by documentId, each draft listed swapped for its published version
+    const published = new Map();
+    const asRecord = (r) => {
+      const pub = published.get(r.documentId);
+      if (!pub) return r;
+      if (r.status === "modified" || contentOf(r) !== contentOf(pub)) unpublished++;
+      return { ...pub, tenant: r.tenant };
+    };
     const send = async (docs) => {
       read += docs.length;
       if (!docs.length || dry) return;
@@ -160,12 +177,13 @@ async function main() {
       refused.push(...(res.refused || []));
     };
     try {
+      if (DRAFTS.has(uid)) for await (const rows of pagesOf(uid, null, "published")) for (const r of rows) published.set(r.documentId, r);
       if (byTenant) {
         for (const key of keys) {
           for await (const rows of pagesOf(uid, key)) {
             const fresh = rows.filter((r) => !seen.has(r.documentId));
             fresh.forEach((r) => seen.add(r.documentId));
-            await send(fresh.map((r) => clean(r, key)));
+            await send(fresh.map((r) => clean(asRecord(r), key)));
           }
         }
         // rows no workspace's filter reached: reported, and filed under --default-tenant when one is given
@@ -173,17 +191,18 @@ async function main() {
           const rest = rows.filter((r) => !seen.has(r.documentId));
           rest.forEach((r) => seen.add(r.documentId));
           unassigned += rest.length;
-          if (DEFAULT_TENANT) await send(rest.map((r) => clean(r, DEFAULT_TENANT)));
+          if (DEFAULT_TENANT) await send(rest.map((r) => clean(asRecord(r), DEFAULT_TENANT)));
         }
       } else {
-        for await (const rows of pagesOf(uid)) await send(rows.map((r) => clean(r)));
+        for await (const rows of pagesOf(uid)) await send(rows.map((r) => clean(asRecord(r))));
       }
     } catch (e) {
       console.error(`${collection}: ${e.message}`);
       failed = true;
       continue;
     }
-    const tail = !unassigned ? "" : DEFAULT_TENANT ? `; ${unassigned} row(s) had no tenant (filed under ${DEFAULT_TENANT})` : `; ${unassigned} row(s) had no tenant and were left`;
+    const tail = (!unassigned ? "" : DEFAULT_TENANT ? `; ${unassigned} row(s) had no tenant (filed under ${DEFAULT_TENANT})` : `; ${unassigned} row(s) had no tenant and were left`)
+      + (unpublished ? `; ${unpublished} had changes not yet published, which were not copied (publish or discard them in Studio first)` : "");
     console.log(dry ? `${collection}: ${read} row(s) in Strapi, nothing written${tail}` : `${collection}: read ${read}: ${outcome(collection, tally, refused)}${tail}`);
   }
   return failed ? 1 : 0;
