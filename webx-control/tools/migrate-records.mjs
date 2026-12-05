@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Moves page templates, page versions, the agent's threads, reviews and releases from Strapi into
-// webx-control (track C3). Safe to run again: rows keep their documentId, and
-// ones already imported are skipped.
+// webx-control (track C3), and when named with --types the rest of C3's types and C5's cookie choices, search statistics
+// and schedules (below). Safe to run again: rows keep their documentId, and ones already imported are skipped.
 //
 //   STRAPI_URL=http://localhost:1337 STRAPI_ADMIN_EMAIL=... STRAPI_ADMIN_PASSWORD=... \
 //   WEBX_CONTROL_URL=http://localhost:1400 WEBX_CONTROL_SERVICE_TOKEN=... \
-//     node tools/migrate-records.mjs [--dry-run] [--default-tenant <key>]
+//     node tools/migrate-records.mjs [--dry-run] [--default-tenant <key>] [--types <collection>,...]
 //
 // Run it before switching Studio over (WEBX_CONTROL_URL + WEBX_CONTROL_SERVICE_TOKEN),
 // so the templates (and threads, reviews, releases) are there when it does. Reads through Strapi's
@@ -22,6 +22,25 @@
 // A menu item keeps its publishedAt (the public sites show the published ones), a workspace's record Strapi's id as strapiId (the
 // engines' content names it by that, until C6). Without --types the five types above move, as before.
 //
+// C5's visitors' rows and the agent's schedules (2026-12-05), also only when named:
+//     node tools/migrate-records.mjs --types consent-log,search-stat     once the public site posts to webx-control (PUBLIC_CONTROL_URL)
+//     node tools/migrate-records.mjs --types agent-schedule              right after Studio's WEBX_CONTROL_QUEUE=1, see below
+//  - consent-log: a cookie choice keeps its documentId and times and only what webx-control keeps of a new one, cut at the same
+//    limits (visitors.rs); one a visitor's post would not have been taken with (no action, say) is reported and left in Strapi.
+//    Strapi keeps its rows, so each copy is marked as one (`engineCopy: "strapi"`): Strapi's analytics and form export count
+//    Strapi's table and leave the copies out of webx-control's numbers, and Studio's list leaves them out while it reads Strapi,
+//    so a choice is counted once before WEBX_CONTROL_OWNS=1, after it and after a rollback.
+//  - search-stat: Strapi's per-query counts are merged into webx-control's (search_stats.rs): each Strapi row once, a rerun adding
+//    only what that row has counted since, so run it again just before WEBX_CONTROL_OWNS=1 to take what Strapi counted after the first
+//    run. A query that looks like personal data, or one new to a workspace that already keeps 20,000, is not taken. What came from
+//    Strapi is kept apart, and Studio's search insights leave it out while they also read Strapi's own counts.
+//  - agent-schedule: a schedule keeps its documentId, runSeq, nextRunAt, whether it is on and every other field; one already in
+//    webx-control is skipped, never overwritten. Jobs are not copied. The order: let Strapi's queue drain (no job queued, running or
+//    paused that still matters), set Studio's WEBX_CONTROL_QUEUE=1 (from then on its tick reads webx-control, and Strapi's schedules
+//    stop moving), then run this at once: a schedule that came due meanwhile runs at the next tick, and none runs twice, because
+//    the copy is taken after Strapi stopped advancing them.
+// These read Strapi's content-manager, which answers 410 for them once Strapi has WEBX_CONTROL_OWNS=1: run them before that.
+//
 // Exit code: 0 done, 1 something failed (what is said on stderr), 2 a setting is missing.
 
 const FIRST = {
@@ -31,20 +50,38 @@ const FIRST = {
   "api::review.review": "review",
   "api::release.release": "release",
 };
-// C3's rest: moved only when named with --types
+// C3's rest and C5's rows: moved only when named with --types
 const LATER = {
   "api::field-policy.field-policy": "field-policy",
   "api::menu-item.menu-item": "menu-item",
   "api::tenant.tenant": "tenant",
+  "api::consent-log.consent-log": "consent-log",
+  "api::search-stat.search-stat": "search-stat",
+  "api::agent-schedule.agent-schedule": "agent-schedule",
 };
 // the types whose rows name their workspace by a relation in Strapi, by a key here
-const BY_TENANT = new Set(["api::review.review", "api::release.release", "api::menu-item.menu-item"]);
+const BY_TENANT = new Set(["api::review.review", "api::release.release", "api::menu-item.menu-item", "api::consent-log.consent-log", "api::search-stat.search-stat"]);
 // Strapi's own bookkeeping, not part of the record
 const DROP = new Set(["id", "createdBy", "updatedBy", "publishedAt", "locale", "localizations", "status"]);
-// a release's publishedAt is when it was published, a menu item's whether it is shown: fields of the record, not Strapi's
-const KEEP = { "api::release.release": ["publishedAt"], "api::menu-item.menu-item": ["publishedAt"] };
+// a release's publishedAt is when it was published, a menu item's whether it is shown, a search's locale its language: fields of
+// the record, not Strapi's
+const KEEP = { "api::release.release": ["publishedAt"], "api::menu-item.menu-item": ["publishedAt"], "api::search-stat.search-stat": ["locale"] };
 // a workspace's record keeps Strapi's id, which the engines' content names it by
 const STRAPI_ID = new Set(["api::tenant.tenant"]);
+// rows Strapi keeps after the copy: marked as copies, so whoever counts Strapi's table next to webx-control's counts them once
+const MARKED = new Set(["api::consent-log.consent-log"]);
+// where a type's rows are sent, when it is not the records collection's own import
+const IMPORT_PATH = { "search-stat": "/internal/records/search-stat/import", "agent-schedule": "/internal/schedules/import" };
+
+/** What one type's import came to, as a line: what the control plane answered, added up over the batches. */
+function outcome(collection, t, refused) {
+  const n = (k) => t[k] || 0;
+  const counts = collection === "search-stat"
+    ? `${n("added")} added, ${n("merged")} merged into a query already counted, ${n("updated")} counted more since, ${n("skipped")} already there, ${n("rejected")} not taken (empty or like personal data), ${n("capped")} over the workspace's cap`
+    : `${n("added")} added, ${n("skipped")} already there`;
+  const shown = refused.slice(0, 20).map((r) => `${r.documentId}: ${r.reason}`).join("; ");
+  return counts + (refused.length ? `; ${refused.length} refused and left in Strapi (${shown}${refused.length > 20 ? `; and ${refused.length - 20} more` : ""})` : "");
+}
 
 /** The types to move: --types names some (by collection: field-policy, menu-item, tenant, or the first five's), else the first five. */
 function typesFromArgs() {
@@ -107,17 +144,20 @@ async function main() {
       const doc = Object.fromEntries(Object.entries(row).filter(([k, v]) => v !== undefined && (!DROP.has(k) || keep.includes(k)) && !(byTenant && k === "tenant")));
       if (tenant) doc.tenantKey = tenant;
       if (STRAPI_ID.has(uid)) doc.strapiId = row.id;
+      if (MARKED.has(uid)) doc.engineCopy = "strapi";
       return doc;
     };
-    let read = 0, added = 0, skipped = 0, unassigned = 0;
+    let read = 0, unassigned = 0;
+    const tally = {}, refused = [];
     const seen = new Set();
     const send = async (docs) => {
       read += docs.length;
       if (!docs.length || dry) return;
-      const w = await plain(`${CONTROL}/internal/records/${collection}/import`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: JSON.stringify(docs) });
+      const w = await plain(`${CONTROL}${IMPORT_PATH[collection] || `/internal/records/${collection}/import`}`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: JSON.stringify(docs) });
       const res = await w.json().catch(() => null);
       if (!w.ok) throw new Error(`import failed: HTTP ${w.status} ${JSON.stringify(res)}`);
-      added += res.added; skipped += res.skipped;
+      for (const [k, v] of Object.entries(res)) if (typeof v === "number") tally[k] = (tally[k] || 0) + v;
+      refused.push(...(res.refused || []));
     };
     try {
       if (byTenant) {
@@ -144,7 +184,7 @@ async function main() {
       continue;
     }
     const tail = !unassigned ? "" : DEFAULT_TENANT ? `; ${unassigned} row(s) had no tenant (filed under ${DEFAULT_TENANT})` : `; ${unassigned} row(s) had no tenant and were left`;
-    console.log(dry ? `${collection}: ${read} row(s) in Strapi, nothing written${tail}` : `${collection}: read ${read}: ${added} added, ${skipped} already there${tail}`);
+    console.log(dry ? `${collection}: ${read} row(s) in Strapi, nothing written${tail}` : `${collection}: read ${read}: ${outcome(collection, tally, refused)}${tail}`);
   }
   return failed ? 1 : 0;
 }

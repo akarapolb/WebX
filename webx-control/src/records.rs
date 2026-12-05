@@ -7,7 +7,7 @@
 //!
 //! Only collections named in `COLLECTIONS` exist: a collection moves here by being
 //! added to that list and switched on in Studio, one at a time.
-use crate::db::{params_from_iter, Connection, Dialect, Value as Sql};
+use crate::db::{params_from_iter, Connection, Dialect, OptionalExtension, Value as Sql};
 use serde_json::{json, Map, Value};
 
 pub const DDL: &str = "
@@ -55,6 +55,23 @@ pub fn known(collection: &str) -> bool {
 
 /// fields kept in their own columns, not in the data document
 const RESERVED: [&str; 4] = ["id", "documentId", "createdAt", "updatedAt"];
+
+/// The mark on a row copied here from an engine that still keeps its own copy (`"engineCopy": "strapi"`), so a reader that counts
+/// the engine's table and this one side by side (Strapi's analytics and its form export, Studio's cookie-consent list while the
+/// engine is still read) can leave the copy out: each row counted once whichever side holds it, before WEBX_CONTROL_OWNS=1, after
+/// it (the engine's tables then frozen copies) and after a rollback. Only an import sets it and only `set_engine_copy` changes it
+/// (a migration's `--move` takes it off before deleting the engine's row); a create drops it and an update keeps what the row had.
+pub const ENGINE_COPY: &str = "engineCopy";
+/// The engines a row may be marked a copy of.
+pub const COPY_ENGINES: [&str; 1] = ["strapi"];
+
+fn engine_copy_of(v: &Value) -> Result<Option<String>, String> {
+    match v.get(ENGINE_COPY) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if COPY_ENGINES.contains(&s.as_str()) => Ok(Some(s.clone())),
+        _ => Err(format!("{ENGINE_COPY} is one of {} or absent", COPY_ENGINES.join(", "))),
+    }
+}
 
 fn field_ok(f: &str) -> bool {
     !f.is_empty() && f.len() <= 64 && f.chars().next().unwrap().is_ascii_alphabetic() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -141,6 +158,8 @@ pub fn create(conn: &Connection, collection: &str, v: &Value, now: &str) -> Resu
     let mut m = payload(v)?;
     let tenant = tenant_of(&m)?;
     m.remove("tenantKey");
+    // a new row is this service's own, never a copy (only an import marks one)
+    m.remove(ENGINE_COPY);
     let doc = new_document_id();
     conn.execute(
         "INSERT INTO records(collection, document_id, tenant_key, data, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?5)",
@@ -159,6 +178,10 @@ pub fn import(conn: &Connection, collection: &str, v: &Value, now: &str) -> Resu
     let mut m = payload(v)?;
     let tenant = tenant_of(&m)?;
     m.remove("tenantKey");
+    match engine_copy_of(v)? {
+        Some(engine) => { m.insert(ENGINE_COPY.into(), json!(engine)); }
+        None => { m.remove(ENGINE_COPY); }
+    }
     let created = v.get("createdAt").and_then(Value::as_str).unwrap_or(now);
     let updated = v.get("updatedAt").and_then(Value::as_str).unwrap_or(created);
     conn.execute(
@@ -175,10 +198,12 @@ pub fn get(conn: &Connection, collection: &str, document_id: &str) -> Result<Opt
     rows.next().transpose().map_err(e)
 }
 
-/// Merge `v`'s fields into the record (as Strapi's update does); null clears a field.
+/// Merge `v`'s fields into the record (as Strapi's update does); null clears a field. Whether the row is an engine's copy is not
+/// the caller's to change (`set_engine_copy` is).
 pub fn update(conn: &Connection, collection: &str, document_id: &str, v: &Value, now: &str) -> Result<Option<Value>, String> {
     let Some(cur) = get(conn, collection, document_id)? else { return Ok(None) };
-    let patch = payload(v)?;
+    let mut patch = payload(v)?;
+    patch.remove(ENGINE_COPY);
     let mut m = payload(&cur)?;
     for (k, val) in patch {
         m.insert(k, val);
@@ -191,6 +216,26 @@ pub fn update(conn: &Connection, collection: &str, document_id: &str, v: &Value,
     )
     .map_err(e)?;
     get(conn, collection, document_id)
+}
+
+/// Mark a row as a copy of `engine`'s row, or (None) as this service's own, without touching anything else of it (its
+/// `updatedAt` included: the row did not change). False when there is no such row.
+pub fn set_engine_copy(conn: &Connection, collection: &str, document_id: &str, engine: Option<&str>) -> Result<bool, String> {
+    if engine.is_some_and(|x| !COPY_ENGINES.contains(&x)) {
+        return Err(format!("{ENGINE_COPY} is one of {}", COPY_ENGINES.join(", ")));
+    }
+    let data: Option<String> = conn.query_row("SELECT data FROM records WHERE collection=?1 AND document_id=?2", [collection, document_id], |r| r.get(0)).optional().map_err(e)?;
+    let Some(data) = data else { return Ok(false) };
+    let mut m = match serde_json::from_str::<Value>(&data) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    match engine {
+        Some(x) => { m.insert(ENGINE_COPY.into(), json!(x)); }
+        None => { m.remove(ENGINE_COPY); }
+    }
+    conn.execute("UPDATE records SET data=?1 WHERE collection=?2 AND document_id=?3", crate::params![Value::Object(m).to_string(), collection, document_id]).map_err(e)?;
+    Ok(true)
 }
 
 pub fn remove(conn: &Connection, collection: &str, document_id: &str) -> Result<bool, String> {
@@ -264,27 +309,43 @@ pub fn list(conn: &Connection, collection: &str, q: &Query) -> Result<(Vec<Value
     Ok((out, total as usize))
 }
 
-/// How many rows a collection has, inside an optional workspace and creation window `[from, before)`.
-pub fn count(conn: &Connection, collection: &str, tenant: Option<&str>, from: Option<&str>, before: Option<&str>) -> Result<usize, String> {
+/// What a count is of: one workspace (or all), a creation window `[from, before)` (times as `jobs::iso` writes them), and
+/// optionally without the rows that are copies of an engine's own (`except_copies_of`, see ENGINE_COPY): what a reader that counts
+/// that engine's table next to this one asks for.
+#[derive(Default, Clone, Copy)]
+pub struct Scope<'a> {
+    pub tenant: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub before: Option<&'a str>,
+    pub except_copies_of: Option<&'a str>,
+}
+
+fn scoped(d: Dialect, collection: &str, s: &Scope) -> Result<(Vec<String>, Vec<Sql>), String> {
     let mut wh = vec!["collection = ?".to_string()];
     let mut args: Vec<Sql> = vec![Sql::Text(collection.to_string())];
-    if let Some(t) = tenant { wh.push("tenant_key = ?".into()); args.push(Sql::Text(t.into())); }
-    if let Some(f) = from { wh.push("created_at >= ?".into()); args.push(Sql::Text(f.into())); }
-    if let Some(b) = before { wh.push("created_at < ?".into()); args.push(Sql::Text(b.into())); }
+    if let Some(t) = s.tenant { wh.push("tenant_key = ?".into()); args.push(Sql::Text(t.into())); }
+    if let Some(f) = s.from { wh.push("created_at >= ?".into()); args.push(Sql::Text(f.into())); }
+    if let Some(b) = s.before { wh.push("created_at < ?".into()); args.push(Sql::Text(b.into())); }
+    if let Some(engine) = s.except_copies_of {
+        let t = expr(d, ENGINE_COPY)?.text;
+        wh.push(format!("({t} IS NULL OR {t} <> ?)"));
+        args.push(Sql::Text(engine.into()));
+    }
+    Ok((wh, args))
+}
+
+/// How many rows a collection has inside a scope.
+pub fn count(conn: &Connection, collection: &str, scope: &Scope) -> Result<usize, String> {
+    let (wh, args) = scoped(conn.dialect(), collection, scope)?;
     let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM records WHERE {}", wh.join(" AND ")), params_from_iter(args.iter()), |r| r.get(0)).map_err(e)?;
     Ok(n as usize)
 }
 
-/// How many rows of a collection hold each value of one field (its text; None where the field is absent), inside an
-/// optional workspace and creation window `[from, before)` (times as `jobs::iso` writes them): the numbers behind an
-/// analytics screen without reading every row.
-pub fn count_by(conn: &Connection, collection: &str, field: &str, tenant: Option<&str>, from: Option<&str>, before: Option<&str>) -> Result<Vec<(Option<String>, usize)>, String> {
+/// How many rows of a collection hold each value of one field (its text; None where the field is absent), inside a scope: the
+/// numbers behind an analytics screen without reading every row.
+pub fn count_by(conn: &Connection, collection: &str, field: &str, scope: &Scope) -> Result<Vec<(Option<String>, usize)>, String> {
     let x = expr(conn.dialect(), field)?.text;
-    let mut wh = vec!["collection = ?".to_string()];
-    let mut args: Vec<Sql> = vec![Sql::Text(collection.to_string())];
-    if let Some(t) = tenant { wh.push("tenant_key = ?".into()); args.push(Sql::Text(t.into())); }
-    if let Some(f) = from { wh.push("created_at >= ?".into()); args.push(Sql::Text(f.into())); }
-    if let Some(b) = before { wh.push("created_at < ?".into()); args.push(Sql::Text(b.into())); }
+    let (wh, args) = scoped(conn.dialect(), collection, scope)?;
     let sql = format!("SELECT {x}, COUNT(*) FROM records WHERE {} GROUP BY 1", wh.join(" AND "));
     let mut st = conn.prepare(&sql).map_err(e)?;
     let rows = st.query_map(params_from_iter(args.iter()), |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? as usize))).map_err(e)?;
@@ -423,11 +484,49 @@ mod tests {
             create(&c, "complaint", &json!({"tenantKey": t}), at).unwrap();
         }
         create(&c, "application", &json!({"tenantKey": "pea"}), "2026-11-04T10:00:00.000Z").unwrap();
-        assert_eq!(count(&c, "complaint", None, None, None).unwrap(), 3);
-        assert_eq!(count(&c, "complaint", Some("pea"), None, None).unwrap(), 2);
-        assert_eq!(count(&c, "complaint", Some("pea"), Some("2026-11-01T00:00:00.000Z"), Some("2026-12-01T00:00:00.000Z")).unwrap(), 1);
-        assert_eq!(count(&c, "application", None, None, None).unwrap(), 1);
-        assert_eq!(count(&c, "registration", None, None, None).unwrap(), 0);
+        let all = Scope::default();
+        let pea = Scope { tenant: Some("pea"), ..all };
+        assert_eq!(count(&c, "complaint", &all).unwrap(), 3);
+        assert_eq!(count(&c, "complaint", &pea).unwrap(), 2);
+        assert_eq!(count(&c, "complaint", &Scope { from: Some("2026-11-01T00:00:00.000Z"), before: Some("2026-12-01T00:00:00.000Z"), ..pea }).unwrap(), 1);
+        assert_eq!(count(&c, "application", &all).unwrap(), 1);
+        assert_eq!(count(&c, "registration", &all).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_engines_copy_is_marked_only_by_an_import_and_left_out_of_a_count_that_asks() {
+        let c = db();
+        let copy = json!({"documentId": "s1", "tenantKey": "pea", "action": "accept_all", "engineCopy": "strapi", "createdAt": "2026-11-02T10:00:00.000Z"});
+        assert!(import(&c, "consent-log", &copy, NOW).unwrap());
+        assert!(import(&c, "consent-log", &json!({"documentId": "s2", "tenantKey": "pea", "action": "reject", "engineCopy": null}), NOW).unwrap());
+        assert!(import(&c, "consent-log", &json!({"documentId": "s3", "engineCopy": "wordpress"}), NOW).is_err(), "only an engine this knows");
+        assert!(import(&c, "consent-log", &json!({"documentId": "s4", "engineCopy": true}), NOW).is_err());
+        let own = create(&c, "consent-log", &json!({"tenantKey": "pea", "action": "accept_all", "engineCopy": "strapi"}), NOW).unwrap();
+        assert!(own.get("engineCopy").is_none(), "a caller cannot make a new row a copy");
+        assert_eq!(get(&c, "consent-log", "s1").unwrap().unwrap()["engineCopy"], "strapi");
+        assert!(get(&c, "consent-log", "s2").unwrap().unwrap().get("engineCopy").is_none());
+
+        let pea = Scope { tenant: Some("pea"), ..Scope::default() };
+        let native = Scope { except_copies_of: Some("strapi"), ..pea };
+        assert_eq!(count(&c, "consent-log", &pea).unwrap(), 3, "all of them by default, as before");
+        assert_eq!(count(&c, "consent-log", &native).unwrap(), 2, "without the copy Strapi still counts itself");
+        let by = count_by(&c, "consent-log", "action", &native).unwrap();
+        assert_eq!(by.iter().find(|(a, _)| a.as_deref() == Some("accept_all")).unwrap().1, 1);
+
+        // an update cannot change the mark; set_engine_copy can, without touching the row's time
+        let u = update(&c, "consent-log", "s1", &json!({"engineCopy": null, "path": "/x"}), "2026-12-01T00:00:00.000Z").unwrap().unwrap();
+        assert_eq!((u["engineCopy"].as_str(), u["path"].as_str()), (Some("strapi"), Some("/x")));
+        let before = get(&c, "consent-log", "s1").unwrap().unwrap()["updatedAt"].clone();
+        assert!(set_engine_copy(&c, "consent-log", "s1", None).unwrap());
+        let after = get(&c, "consent-log", "s1").unwrap().unwrap();
+        assert!(after.get("engineCopy").is_none());
+        assert_eq!((after["updatedAt"].clone(), after["path"].as_str()), (before, Some("/x")), "nothing else of the row changed");
+        assert_eq!(count(&c, "consent-log", &native).unwrap(), 3);
+        assert!(set_engine_copy(&c, "consent-log", "s2", Some("strapi")).unwrap());
+        assert_eq!(count(&c, "consent-log", &native).unwrap(), 2);
+        assert!(set_engine_copy(&c, "consent-log", "s2", Some("drupal")).is_err());
+        assert!(!set_engine_copy(&c, "consent-log", "nope", Some("strapi")).unwrap());
+        assert!(!set_engine_copy(&c, "complaint", "s2", None).unwrap(), "another collection's row is not this one");
     }
 
     #[test]
@@ -438,14 +537,15 @@ mod tests {
         }
         create(&c, "consent-log", &json!({"tenantKey": "pea"}), "2026-11-04T10:00:00.000Z").unwrap();
         create(&c, "page-version", &json!({"tenantKey": "pea", "action": "x"}), "2026-11-04T10:00:00.000Z").unwrap();
-        let all = count_by(&c, "consent-log", "action", None, None, None).unwrap();
+        let all = count_by(&c, "consent-log", "action", &Scope::default()).unwrap();
         assert_eq!(all.iter().map(|(_, n)| n).sum::<usize>(), 5, "every row of the collection, none of another");
-        let pea = count_by(&c, "consent-log", "action", Some("pea"), None, None).unwrap();
+        let in_pea = Scope { tenant: Some("pea"), ..Scope::default() };
+        let pea = count_by(&c, "consent-log", "action", &in_pea).unwrap();
         assert_eq!(pea.iter().find(|(a, _)| a.as_deref() == Some("accept_all")).unwrap().1, 2);
         assert!(pea.iter().any(|(a, n)| a.is_none() && *n == 1), "a row without the field is counted under None");
-        let nov = count_by(&c, "consent-log", "action", Some("pea"), Some("2026-11-01T00:00:00.000Z"), Some("2026-12-01T00:00:00.000Z")).unwrap();
+        let nov = count_by(&c, "consent-log", "action", &Scope { from: Some("2026-11-01T00:00:00.000Z"), before: Some("2026-12-01T00:00:00.000Z"), ..in_pea }).unwrap();
         assert_eq!(nov.iter().map(|(_, n)| n).sum::<usize>(), 3, "the window is from-inclusive, before-exclusive");
-        assert!(count_by(&c, "consent-log", "bad field!", None, None, None).is_err());
+        assert!(count_by(&c, "consent-log", "bad field!", &Scope::default()).is_err());
     }
 
     #[test]

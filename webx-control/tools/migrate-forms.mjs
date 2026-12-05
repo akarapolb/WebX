@@ -17,6 +17,11 @@
 //   --move      after a row is safely in the control plane, delete it from Strapi (and, with it, its file reference).
 //               Without this, Strapi's rows stay and a list that reads both places shows a migrated row twice until they are deleted.
 //
+// A copy whose original Strapi keeps is marked as one (`engineCopy: "strapi"`, records.rs), and so is a row an earlier run copied
+// without the mark: Strapi's analytics and its Excel export count Strapi's own table and leave the marked rows out of webx-control's
+// numbers, so a submission is counted once before WEBX_CONTROL_OWNS=1, after it (Strapi's table then a frozen copy) and after a
+// rollback. With --move the mark is taken off just before the row is deleted from Strapi (if the delete then fails, run it again).
+//
 // Exit code: 0 done, 1 something failed (what is said on stderr), 2 a setting is missing or the flags do not fit.
 
 const TYPES = {
@@ -80,7 +85,11 @@ async function main() {
   let failed = false;
   for (const [uid, { collection, file }] of Object.entries(TYPES)) {
     const seen = new Set();
-    let read = 0, added = 0, skipped = 0, moved = 0, files = 0, unassigned = 0;
+    let read = 0, added = 0, skipped = 0, moved = 0, files = 0, unassigned = 0, marked = 0;
+    const mark = async (id, on) => {
+      const r = await control(`/records/${collection}/${encodeURIComponent(id)}/engine-copy`, on ? { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ engine: "strapi" }) } : { method: "DELETE" });
+      if (!r.ok) throw new Error(`${id}: ${on ? "marking it as Strapi's copy" : "taking off its mark as Strapi's copy"}: HTTP ${r.status}`);
+    };
     const handle = async (row, tenant) => {
       const id = row.documentId;
       read++;
@@ -88,9 +97,13 @@ async function main() {
       const there = await control(`/records/${collection}/${encodeURIComponent(id)}`);
       if (there.ok) {
         skipped++;
+        // copied by a run from before the mark: Strapi still has it, so it is a copy
+        const held = (await there.json().catch(() => null))?.data;
+        if (!dry && !move && held && held.engineCopy !== "strapi") { await mark(id, true); marked++; }
       } else if (!dry) {
         const doc = Object.fromEntries(Object.entries(row).filter(([k, v]) => !DROP.has(k) && v !== undefined));
         doc.tenantKey = tenant;
+        doc.engineCopy = "strapi";
         if (file) {
           const meta = await carryFile(row[file], tenant, collection);
           if (meta) { doc[file] = meta; files++; } else delete doc[file];
@@ -104,6 +117,8 @@ async function main() {
       if (move && !dry) {
         const check = await control(`/records/${collection}/${encodeURIComponent(id)}`);
         if (!check.ok) throw new Error(`${id}: not in the control plane after the import, so it is not deleted from Strapi`);
+        // from here on it is webx-control's own: counted there, no longer in Strapi
+        if ((await check.json().catch(() => null))?.data?.engineCopy) await mark(id, false);
         const del = await strapi(`/content-manager/collection-types/${uid}/${encodeURIComponent(id)}`, { method: "DELETE" });
         if (!del.ok) throw new Error(`${id}: deleting it from Strapi: HTTP ${del.status}`);
         moved++;
@@ -121,7 +136,7 @@ async function main() {
       console.error(`${collection}: ${e.message}`);
       failed = true;
     }
-    console.log(`${collection}: read ${read}${dry ? ", nothing written" : `: ${added} added, ${skipped} already there${file ? `, ${files} file(s) carried` : ""}${move ? `, ${moved} deleted from Strapi` : ""}`}${unassigned ? `; ${unassigned} row(s) had no tenant${DEFAULT_TENANT ? ` (filed under ${DEFAULT_TENANT})` : " and were left (use --default-tenant)"}` : ""}`);
+    console.log(`${collection}: read ${read}${dry ? ", nothing written" : `: ${added} added, ${skipped} already there${marked ? ` (${marked} of them now marked as Strapi's copies)` : ""}${file ? `, ${files} file(s) carried` : ""}${move ? `, ${moved} deleted from Strapi` : ""}`}${unassigned ? `; ${unassigned} row(s) had no tenant${DEFAULT_TENANT ? ` (filed under ${DEFAULT_TENANT})` : " and were left (use --default-tenant)"}` : ""}`);
   }
   return failed ? 1 : 0;
 }

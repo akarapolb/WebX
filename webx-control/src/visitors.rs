@@ -104,6 +104,35 @@ pub fn consent_document(body: &Value, tenant_key: &str) -> Result<Value, String>
     Ok(Value::Object(o))
 }
 
+/// A cookie choice copied from an engine (a migration: `POST /internal/records/consent-log/import`) as it is stored: what a new
+/// one keeps (`consent_document`'s fields, cut at the same limits, and its workspace), the row's own `documentId` and times, and
+/// whether it is a copy the engine still keeps (records::ENGINE_COPY, checked by records::import). Refused, with why, when a
+/// visitor's post would have been: no action, categories that are not a small object, no workspace key, a time that is not one.
+pub fn consent_import(row: &Value) -> Result<Value, String> {
+    let doc = row.get("documentId").and_then(Value::as_str).filter(|d| !d.is_empty()).ok_or("an imported cookie choice needs its documentId")?;
+    let tenant = match row.get("tenantKey").and_then(Value::as_str) {
+        Some(t) if crate::identity::valid_tenant(t) => t,
+        _ => return Err("tenantKey is not a workspace key".into()),
+    };
+    // the row itself is the data (a field of it named "data" is not a wrapper here)
+    let Value::Object(mut o) = consent_document(&json!({ "data": row }), tenant)? else { unreachable!("consent_document makes an object") };
+    o.insert("documentId".into(), json!(doc));
+    // written as this service writes its own times, so a summary's window compares them as it compares those
+    for k in ["createdAt", "updatedAt"] {
+        let at = match row.get(k) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(s)) => crate::jobs::parse_iso(s),
+            Some(_) => None,
+        };
+        let Some(ms) = at else { return Err(format!("{k} is not a time")) };
+        o.insert(k.into(), json!(crate::jobs::iso(ms)));
+    }
+    if let Some(x) = row.get(crate::records::ENGINE_COPY) {
+        o.insert(crate::records::ENGINE_COPY.into(), x.clone());
+    }
+    Ok(Value::Object(o))
+}
+
 /// How the dashboards class a consent action, as Strapi's analytics counts it: accept, reject, or custom.
 pub fn consent_class(action: &str) -> &'static str {
     let a = action.to_lowercase();
@@ -220,6 +249,28 @@ mod tests {
         assert!(consent_document(&json!({"data": {"action": "a", "categories": [1]}}), "dga").is_err());
         assert!(consent_document(&json!({"data": {"action": "a", "categories": {"k": long.repeat(2)}}}), "dga").is_err());
         assert!(consent_document(&json!("nope"), "dga").is_err());
+    }
+
+    #[test]
+    fn an_imported_choice_keeps_what_a_new_one_keeps_with_its_id_times_and_mark() {
+        let long = "x".repeat(2000);
+        let row = json!({"documentId": "abc", "tenantKey": "pea", "consentId": "c1", "action": "accept_all", "categories": {"analytics": true}, "language": "th", "path": long, "userAgent": "UA",
+            "createdAt": "2026-11-01T01:00:00Z", "updatedAt": "2026-11-01T01:00:00.500Z", "engineCopy": "strapi", "ip": "203.0.113.9", "tenant": {"count": 1}, "createdBy": {"id": 1}, "data": "not a wrapper"});
+        let d = consent_import(&row).unwrap();
+        assert_eq!((d["documentId"].as_str(), d["tenantKey"].as_str(), d["action"].as_str(), d["engineCopy"].as_str()), (Some("abc"), Some("pea"), Some("accept_all"), Some("strapi")));
+        assert_eq!(d["path"].as_str().unwrap().len(), 512, "the same limit as a new choice");
+        assert_eq!((d["createdAt"].as_str(), d["updatedAt"].as_str()), (Some("2026-11-01T01:00:00.000Z"), Some("2026-11-01T01:00:00.500Z")), "times written as this service writes its own");
+        for k in ["ip", "tenant", "createdBy", "data"] {
+            assert!(d.get(k).is_none(), "{k} is not kept");
+        }
+        assert!(consent_import(&json!({"documentId": "a", "tenantKey": "pea"})).unwrap_err().contains("action"));
+        assert!(consent_import(&json!({"tenantKey": "pea", "action": "reject"})).unwrap_err().contains("documentId"));
+        assert!(consent_import(&json!({"documentId": "a", "action": "reject"})).unwrap_err().contains("tenantKey"));
+        assert!(consent_import(&json!({"documentId": "a", "tenantKey": "Not A Key", "action": "reject"})).is_err());
+        assert!(consent_import(&json!({"documentId": "a", "tenantKey": "pea", "action": "reject", "createdAt": "yesterday"})).unwrap_err().contains("createdAt"));
+        assert!(consent_import(&json!({"documentId": "a", "tenantKey": "pea", "action": "reject", "categories": [1]})).is_err());
+        let bare = consent_import(&json!({"documentId": "a", "tenantKey": "pea", "action": "reject"})).unwrap();
+        assert!(bare.get("createdAt").is_none() && bare.get("engineCopy").is_none(), "{bare}");
     }
 
     #[test]

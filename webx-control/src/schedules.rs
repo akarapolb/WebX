@@ -100,6 +100,37 @@ pub fn create(conn: &Connection, v: &Value, now: i64) -> Result<Value, String> {
     get(conn, &doc)?.ok_or_else(|| "schedule vanished".to_string())
 }
 
+/// A migration (Strapi's agent schedules, webx-control/tools/migrate-records.mjs): the schedule keeps its documentId, `runSeq`,
+/// `nextRunAt`, whether it is on, its times and every other field it had (recurrence, template, owner's id, authorisation, the
+/// tick's bookkeeping). One already here is skipped, never overwritten, so a rerun changes nothing. False when it was there.
+pub fn import(conn: &Connection, v: &Value, now: i64) -> Result<bool, String> {
+    let doc = text_of(v, "documentId").ok_or("an imported schedule needs its documentId")?;
+    let tenant = match text_of(v, "tenantKey") {
+        Some(t) if crate::identity::valid_tenant(t) => t,
+        _ => return Err("tenantKey is not a workspace key".into()),
+    };
+    let owner = text_of(v, "ownerEmail").ok_or("ownerEmail is required")?;
+    let next = time_of(v, "nextRunAt")?;
+    let enabled = match v.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("enabled must be true or false".into()),
+    };
+    let seq = match v.get("runSeq") {
+        None | Some(Value::Null) => 0,
+        Some(x) => x.as_i64().filter(|n| *n >= 0).ok_or("runSeq must be a whole number, 0 or more")?,
+    };
+    let created = time_of(v, "createdAt")?.unwrap_or(now);
+    let updated = time_of(v, "updatedAt")?.unwrap_or(created);
+    let n = conn
+        .execute(
+            "INSERT INTO agent_schedules(document_id, tenant_key, owner_email, enabled, next_run_ms, run_seq, created_ms, updated_ms, data) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT (document_id) DO NOTHING",
+            crate::params![doc, tenant, owner, enabled as i64, next, seq, created, updated, Value::Object(data_of(v)).to_string()],
+        )
+        .map_err(e)?;
+    Ok(n == 1)
+}
+
 /// Change a schedule from the owner's side (rename, new recurrence, turn on or off). Any change bumps `runSeq`, so a tick
 /// that read the old schedule loses its compare-and-set. `null` clears a field.
 pub fn update(conn: &Connection, id: &str, v: &Value, now: i64) -> Result<Option<Value>, String> {
@@ -354,6 +385,64 @@ mod tests {
         assert_eq!(list(&c, Some("dga"), None, Some(false), None, 1, 10).unwrap().1, 1);
         assert_eq!(list(&c, None, None, None, Some(1000), 1, 10).unwrap().1, 2, "created at 1000 counts: the bound is inclusive");
         assert_eq!(list(&c, None, None, None, Some(1001), 1, 10).unwrap().1, 0);
+    }
+
+    /// Strapi's agent-schedule row, as migrate-records.mjs sends it
+    fn strapi_row(id: &str) -> Value {
+        json!({"documentId": id, "tenantKey": "dga", "ownerEmail": "a@x.org", "ownerUserId": "7", "engine": "strapi", "name": "Weekly audit", "template": "audit",
+            "params": {"depth": 2}, "lang": "th", "recurrence": {"freq": "weekly", "byWeekday": [1], "hour": 9, "minute": 0, "tz": "Asia/Bangkok"},
+            "enabled": true, "nextRunAt": iso(T0 + 3_600_000), "lastRunAt": iso(T0 - 604_800_000), "lastJobId": "job1", "consecutiveFailures": 1,
+            "authorizedAt": iso(T0 - 86_400_000), "authorizedUntil": iso(T0 + 89 * 86_400_000), "requiredLevel": "read", "policySnapshot": {"level": "read"},
+            "runSeq": 12, "createdAt": "2026-09-01T00:00:00.000Z", "updatedAt": "2026-11-30T00:00:00.000Z"})
+    }
+
+    #[test]
+    fn an_import_keeps_the_schedule_as_strapi_had_it_and_never_overwrites() {
+        let c = db();
+        assert!(import(&c, &strapi_row("s1"), T0).unwrap());
+        let s = get(&c, "s1").unwrap().unwrap();
+        assert_eq!((s["runSeq"].as_i64(), s["enabled"].as_bool(), s["nextRunAt"].clone()), (Some(12), Some(true), json!(iso(T0 + 3_600_000))));
+        assert_eq!((s["createdAt"].as_str(), s["updatedAt"].as_str()), (Some("2026-09-01T00:00:00.000Z"), Some("2026-11-30T00:00:00.000Z")));
+        assert_eq!((s["recurrence"]["freq"].as_str(), s["ownerUserId"].as_str(), s["authorizedUntil"].clone(), s["consecutiveFailures"].as_i64()), (Some("weekly"), Some("7"), json!(iso(T0 + 89 * 86_400_000)), Some(1)));
+        let made = create(&c, &strapi_row("ignored"), T0).unwrap();
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys(&s), keys(&made), "the same fields as one saved here");
+        assert!(remove(&c, made["documentId"].as_str().unwrap()).unwrap());
+        // a second run, even with changed fields, leaves the row as it is
+        let mut changed = strapi_row("s1");
+        changed["runSeq"] = json!(13);
+        changed["name"] = json!("Renamed");
+        assert!(!import(&c, &changed, T0).unwrap());
+        let again = get(&c, "s1").unwrap().unwrap();
+        assert_eq!((again["runSeq"].as_i64(), again["name"].as_str()), (Some(12), Some("Weekly audit")));
+        // its compare-and-set goes on from Strapi's runSeq: a tick that read 12 advances it, one that read 0 does not
+        assert_eq!(advance(&c, &json!({"documentId": "s1", "expectedSeq": 0, "nextRunAt": iso(T0 + 7 * 86_400_000)}), T0).unwrap().unwrap()["ok"], false);
+        assert_eq!(advance(&c, &json!({"documentId": "s1", "expectedSeq": 12, "nextRunAt": iso(T0 + 7 * 86_400_000)}), T0 + 3_600_000).unwrap().unwrap()["ok"], true);
+        assert!(due(&c, T0 + 3_600_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_imported_schedule_that_is_off_or_due_is_listed_as_such() {
+        let c = db();
+        let mut off = strapi_row("off");
+        off["enabled"] = json!(false);
+        off["disabledReason"] = json!("failures");
+        let mut late = strapi_row("late");
+        late["nextRunAt"] = json!(iso(T0 - 60_000));
+        let mut bare = json!({"documentId": "bare", "tenantKey": "pea", "ownerEmail": "b@x.org", "name": "N", "template": "t"});
+        assert!(import(&c, &off, T0).unwrap() && import(&c, &late, T0).unwrap() && import(&c, &bare, T0).unwrap());
+        assert_eq!(due(&c, T0).unwrap().iter().map(|s| s["documentId"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["late"]);
+        let b = get(&c, "bare").unwrap().unwrap();
+        assert_eq!((b["runSeq"].as_i64(), b["enabled"].as_bool(), b["nextRunAt"].clone(), b["createdAt"].clone()), (Some(0), Some(true), Value::Null, json!(iso(T0))));
+        assert_eq!(get(&c, "off").unwrap().unwrap()["disabledReason"], "failures");
+        // what a schedule must have, and a workspace key control accepts
+        bare["documentId"] = json!("bare2");
+        for (k, v) in [("tenantKey", json!("No Such Key")), ("ownerEmail", json!("")), ("documentId", json!(null)), ("runSeq", json!(-1)), ("enabled", json!("yes")), ("nextRunAt", json!("tomorrow"))] {
+            let mut bad = bare.clone();
+            bad[k] = v.clone();
+            assert!(import(&c, &bad, T0).is_err(), "{k}: {v}");
+        }
+        assert!(get(&c, "bare2").unwrap().is_none());
     }
 
     #[test]

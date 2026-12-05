@@ -1171,6 +1171,40 @@ fn records_query(raw: Option<&str>) -> Result<records::Query, String> {
     Ok(q)
 }
 
+/// The query of a summary route: `tenant`, `from` and `before` (a creation window, times), and `exceptEngineCopies` (an engine whose
+/// copies to leave out: the caller counts that engine's own table next to this one).
+#[derive(Default)]
+struct SummaryWindow {
+    tenant: Option<String>,
+    from: Option<String>,
+    before: Option<String>,
+    except: Option<String>,
+}
+
+impl SummaryWindow {
+    fn scope(&self) -> records::Scope<'_> {
+        records::Scope { tenant: self.tenant.as_deref(), from: self.from.as_deref(), before: self.before.as_deref(), except_copies_of: self.except.as_deref() }
+    }
+}
+
+fn summary_window(raw: Option<&str>) -> Result<SummaryWindow, String> {
+    let mut w = SummaryWindow::default();
+    for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = percent_decode(v);
+        let time = |v: &str| jobs::parse_iso(v).map(jobs::iso).ok_or_else(|| format!("{k} is not a time"));
+        match k {
+            "tenant" if !v.is_empty() => w.tenant = Some(v),
+            "from" => w.from = Some(time(&v)?),
+            "before" => w.before = Some(time(&v)?),
+            "exceptEngineCopies" if records::COPY_ENGINES.contains(&v.as_str()) => w.except = Some(v),
+            "exceptEngineCopies" => return Err(format!("exceptEngineCopies is one of {}", records::COPY_ENGINES.join(", "))),
+            _ => return Err(format!("unsupported parameter {k}")),
+        }
+    }
+    Ok(w)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1423,13 +1457,28 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
                 Err(m) => bad(m),
             }
         }
-        // what visitors searched for (C5): read-only here, written by POST /api/search-stats/log; same list query as a collection
+        // what visitors searched for (C5): written by POST /api/search-stats/log; same list query as a collection
         ("GET", ["records", "search-stat"]) => {
             let q = match records_query(raw.as_deref()) { Ok(q) => q, Err(m) => return bad(m) };
             match search_stats::list(&conn, &q) {
                 Ok((rows, total)) => Json(json!({"data": rows, "meta": {"pagination": {"page": q.page, "pageSize": q.page_size, "pageCount": total.div_ceil(q.page_size), "total": total}}})).into_response(),
                 Err(m) => bad(m),
             }
+        }
+        // a migration of Strapi's per-query counts (tools/migrate-records.mjs --types search-stat): each of its rows merged once, a
+        // rerun adding only what a row has counted since; a query that looks like personal data, or new past a workspace's cap, is
+        // not taken (search_stats::import). Answers how many rows went which way.
+        ("POST", ["records", "search-stat", "import"]) => {
+            let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
+            let Some(rows) = v.as_array() else { return bad("body must be an array of rows".into()) };
+            let mut n: serde_json::Map<String, Value> = search_stats::Imported::ALL.iter().map(|o| (o.name().to_string(), json!(0))).collect();
+            for (i, r) in rows.iter().enumerate() {
+                match search_stats::import(&conn, r, search_stats::MAX_DISTINCT, &now_iso()) {
+                    Ok(o) => { n.insert(o.name().into(), json!(n[o.name()].as_u64().unwrap_or(0) + 1)); }
+                    Err(m) => return bad(format!("row {i}: {m}")),
+                }
+            }
+            Json(Value::Object(n)).into_response()
         }
         ("POST", ["records", c]) if records::known(c) => {
             let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
@@ -1455,17 +1504,48 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
             let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
             let Some(rows) = v.as_array() else { return bad("body must be an array of records".into()) };
             let (mut added, mut skipped) = (0, 0);
+            let mut refused = Vec::new();
             for (i, r) in rows.iter().enumerate() {
+                // a cookie choice keeps what one a visitor posts here keeps (visitors.rs), with its id, times and engine mark; one a
+                // visitor's post would not have been taken with is left out and said, not failed: it stays where it was
+                let r = if *c == "consent-log" {
+                    match visitors::consent_import(r) {
+                        Ok(d) => d,
+                        Err(m) => { refused.push(json!({"documentId": r.get("documentId").cloned().unwrap_or(Value::Null), "reason": m})); continue; }
+                    }
+                } else {
+                    r.clone()
+                };
                 // a migration keeps personal data that is already ciphertext under this key, and encrypts what is plain
-                let r = match sealed(&app, c, r, true) { Ok(r) => r, Err(resp) => return resp };
+                let r = match sealed(&app, c, &r, true) { Ok(r) => r, Err(resp) => return resp };
                 match records::import(&conn, c, &r, &now_iso()) {
                     Ok(true) => added += 1,
                     Ok(false) => skipped += 1,
                     Err(m) => return bad(format!("record {i}: {m}")),
                 }
             }
-            Json(json!({"added": added, "skipped": skipped})).into_response()
+            let mut out = json!({"added": added, "skipped": skipped});
+            if *c == "consent-log" {
+                out["refused"] = json!(refused);
+            }
+            Json(out).into_response()
         }
+        // whether a row is a copy of an engine's that the engine still keeps (records::ENGINE_COPY): set by a migration that keeps
+        // the engine's rows, taken off by one that deletes them (`--move`), before it does. The row is otherwise left as it is.
+        ("PUT", ["records", c, id, "engine-copy"]) if records::known(c) => {
+            let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
+            let Some(engine) = v.get("engine").and_then(Value::as_str) else { return bad("engine is required".into()) };
+            match records::set_engine_copy(&conn, c, id, Some(engine)) {
+                Ok(true) => Json(json!({"data": {"documentId": id, "engineCopy": engine}})).into_response(),
+                Ok(false) => not_found(),
+                Err(m) => bad(m),
+            }
+        }
+        ("DELETE", ["records", c, id, "engine-copy"]) if records::known(c) => match records::set_engine_copy(&conn, c, id, None) {
+            Ok(true) => Json(json!({"data": {"documentId": id, "engineCopy": null}})).into_response(),
+            Ok(false) => not_found(),
+            Err(m) => fail(m),
+        },
         ("GET", ["records", c, id]) if records::known(c) => match records::get(&conn, c, id) {
             Ok(Some(row)) => match opened(&app, c, row) { Ok(r) => Json(json!({"data": r})).into_response(), Err(r) => r },
             Ok(None) => not_found(),
@@ -1612,6 +1692,21 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
                 Err(m) => bad(m),
             }
         }
+        // a migration of Strapi's schedules (tools/migrate-records.mjs --types agent-schedule): each keeps its id, runSeq and next run;
+        // one already here is skipped, never overwritten. Jobs are not copied (the queue is drained before the switch)
+        ("POST", ["schedules", "import"]) => {
+            let v: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return bad("body is not JSON".into()) };
+            let Some(rows) = v.as_array() else { return bad("body must be an array of schedules".into()) };
+            let (mut added, mut skipped) = (0, 0);
+            for (i, r) in rows.iter().enumerate() {
+                match schedules::import(&conn, r, now_ms()) {
+                    Ok(true) => added += 1,
+                    Ok(false) => skipped += 1,
+                    Err(m) => return bad(format!("schedule {i}: {m}")),
+                }
+            }
+            Json(json!({"added": added, "skipped": skipped})).into_response()
+        }
         ("GET", ["schedules", "due"]) => match schedules::due(&conn, now_ms()) {
             Ok(rows) => Json(json!({"schedules": rows})).into_response(),
             Err(m) => fail(m),
@@ -1644,23 +1739,13 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
             Err(m) => fail(m),
         },
         // how many submissions each form has, for one workspace (or all) and optionally a creation window [from, before): the
-        // numbers an analytics screen shows next to the engine's own; no personal data is read, so no key is needed
+        // numbers an analytics screen shows next to the engine's own; no personal data is read, so no key is needed.
+        // `exceptEngineCopies=strapi` leaves out the rows copied from Strapi that Strapi still counts itself (records::ENGINE_COPY)
         ("GET", ["forms", "summary"]) => {
-            let (mut tenant, mut from, mut before) = (None, None, None);
-            for pair in raw.as_deref().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let v = percent_decode(v);
-                let time = |v: &str| jobs::parse_iso(v).map(jobs::iso).ok_or_else(|| format!("{k} is not a time"));
-                match k {
-                    "tenant" if !v.is_empty() => tenant = Some(v),
-                    "from" => from = match time(&v) { Ok(t) => Some(t), Err(m) => return bad(m) },
-                    "before" => before = match time(&v) { Ok(t) => Some(t), Err(m) => return bad(m) },
-                    _ => return bad(format!("unsupported parameter {k}")),
-                }
-            }
+            let w = match summary_window(raw.as_deref()) { Ok(w) => w, Err(m) => return bad(m) };
             let mut out = serde_json::Map::new();
             for c in forms::COLLECTIONS {
-                match records::count(&conn, c, tenant.as_deref(), from.as_deref(), before.as_deref()) {
+                match records::count(&conn, c, &w.scope()) {
                     Ok(n) => { out.insert(c.into(), json!(n)); }
                     Err(m) => return bad(m),
                 }
@@ -1668,21 +1753,10 @@ async fn internal(State(app): State<Shared>, method: axum::http::Method, headers
             Json(json!({"data": out})).into_response()
         }
         // the cookie-consent numbers an analytics screen shows: {total, accept, reject, custom}, for one workspace (or all)
-        // and optionally a creation window [from, before)
+        // and optionally a creation window [from, before); `exceptEngineCopies=strapi` as above
         ("GET", ["consent", "summary"]) => {
-            let (mut tenant, mut from, mut before) = (None, None, None);
-            for pair in raw.as_deref().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let v = percent_decode(v);
-                let time = |v: &str| jobs::parse_iso(v).map(jobs::iso).ok_or_else(|| format!("{k} is not a time"));
-                match k {
-                    "tenant" if !v.is_empty() => tenant = Some(v),
-                    "from" => from = match time(&v) { Ok(t) => Some(t), Err(m) => return bad(m) },
-                    "before" => before = match time(&v) { Ok(t) => Some(t), Err(m) => return bad(m) },
-                    _ => return bad(format!("unsupported parameter {k}")),
-                }
-            }
-            match records::count_by(&conn, "consent-log", "action", tenant.as_deref(), from.as_deref(), before.as_deref()) {
+            let w = match summary_window(raw.as_deref()) { Ok(w) => w, Err(m) => return bad(m) };
+            match records::count_by(&conn, "consent-log", "action", &w.scope()) {
                 Ok(counts) => Json(json!({"data": visitors::consent_summary(&counts)})).into_response(),
                 Err(m) => bad(m),
             }
@@ -1725,7 +1799,7 @@ fn open_database(target: &str) -> Result<db::Connection, String> {
     mfa::migrate(&conn)?;
     batch(jobs::DDL)?;
     batch(schedules::DDL)?;
-    batch(search_stats::DDL)?;
+    search_stats::init(&conn)?;
     batch(files::DDL)?;
     batch(outbox::DDL)?;
     batch(form_settings::DDL)?;

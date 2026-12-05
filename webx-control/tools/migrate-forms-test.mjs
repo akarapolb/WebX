@@ -113,8 +113,18 @@ try {
   check("the moved complaint can be tracked by its reference", (await fetch(`${BASE}/api/complaints/track/DGA-CMP-2568-111111?tenant=pea`)).status === 200);
   check("Strapi's rows are still there without --move", strapiRows["api::complaint.complaint"].length === 3 && deleted.length === 0);
 
+  // Strapi keeps its rows, so each copy is marked as one, and the counts Strapi's analytics adds to its own leave the copies out
+  const summary = async (q = "") => (await (await control("GET", `/forms/summary${q}`)).json()).data;
+  check("each copy is marked as Strapi's", [c1, c2, ap, rg].every((r) => r?.engineCopy === "strapi"), JSON.stringify([c1?.engineCopy, c2?.engineCopy, ap?.engineCopy, rg?.engineCopy]));
+  const all = await summary(), own = await summary("?exceptEngineCopies=strapi");
+  check("the summary counts them by default, and not when Strapi asks without its copies", all.complaint === 2 && all.application === 1 && own.complaint === 0 && own.application === 0 && own.registration === 0 && own["contact-message"] === 0, JSON.stringify([all, own]));
+  check("only an engine the control plane knows can be left out", (await control("GET", "/forms/summary?exceptEngineCopies=drupal")).status === 400);
+
+  // a row an earlier run copied without the mark (simulated by taking it off) is marked when the tool meets it again
+  check("the mark can be taken off on its own", (await control("DELETE", "/records/complaint/cmp00000000000000000001a/engine-copy")).status === 200 && (await read("complaint", "cmp00000000000000000001a")).engineCopy === undefined);
   const again = (await run());
-  check("run again it skips what is there and carries no file twice", again.code === 0 && /complaint: read 2: 0 added, 2 already there, 0 file\(s\) carried/.test(again.out) && /application: read 1: 0 added, 1 already there, 0 file\(s\) carried/.test(again.out), again.out + again.err);
+  check("run again it skips what is there, marks what an older run left unmarked, and carries no file twice", again.code === 0 && /complaint: read 2: 0 added, 2 already there \(1 of them now marked as Strapi's copies\), 0 file\(s\) carried/.test(again.out) && /application: read 1: 0 added, 1 already there, 0 file\(s\) carried/.test(again.out) && (await read("complaint", "cmp00000000000000000001a")).engineCopy === "strapi", again.out + again.err);
+  check("marking changes nothing else of the row", (await read("complaint", "cmp00000000000000000001a")).updatedAt === "2025-01-05T01:00:00.000Z");
 
   const filed = (await run("--default-tenant", "dga"));
   const c3 = await read("complaint", "cmp00000000000000000003c");
@@ -123,6 +133,9 @@ try {
   const moved = (await run("--move"));
   check("--move deletes from Strapi only what is safely in the control plane", moved.code === 0 && /complaint: read 2: 0 added, 2 already there, 0 file\(s\) carried, 2 deleted from Strapi; 1 row\(s\) had no tenant and were left/.test(moved.out) && deleted.sort().join() === ["app00000000000000000001a", "cmp00000000000000000001a", "cmp00000000000000000002b", "msg00000000000000000001a", "reg00000000000000000001a"].sort().join(), moved.out + moved.err + JSON.stringify(deleted));
   check("the row that had no tenant is still in Strapi, untouched", strapiRows["api::complaint.complaint"].map((r) => r.documentId).join() === "cmp00000000000000000003c");
+  const afterMove = await summary("?exceptEngineCopies=strapi");
+  check("a moved row is the control plane's own: no mark, and counted for Strapi, which no longer has it", (await read("complaint", "cmp00000000000000000001a")).engineCopy === undefined && afterMove.complaint === 2 && afterMove.application === 1 && afterMove.registration === 1 && afterMove["contact-message"] === 1, JSON.stringify(afterMove));
+  check("the one copy Strapi still has stays marked", (await read("complaint", "cmp00000000000000000003c")).engineCopy === "strapi" && (await summary("?exceptEngineCopies=strapi&tenant=dga")).complaint === 1, JSON.stringify(await read("complaint", "cmp00000000000000000003c")));
   check("--dry-run with --move is refused", (await run("--dry-run", "--move")).code === 2);
 
   // a file that cannot be downloaded stops that row, says why, and exits non-zero; the row is not half-moved
