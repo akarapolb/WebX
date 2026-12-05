@@ -126,9 +126,11 @@ without being stored, with the same 204**, so a caller cannot probe what was kep
 clamped to 0..10000. A workspace keeps at most 20,000 different queries (a new one past that is dropped; known ones still
 count), a body past 4 KB is refused (413), and an address may search 30 times a minute (its own allowance, apart from the
 consent log's). Read with `GET /internal/records/search-stat?filter=tenantKey:eq:<key>&sort=count:DESC&pageSize=500` (service
-token; filters `tenantKey` and `locale` eq, `query` contains; sorts `count` `results` `zeroCount` `lastAt` `query` `createdAt`),
-which is read-only here. Studio's search insights add these counts to the engine's per query
-(`webx-studio/lib/cms/stat-merge.ts`, the top 1000 queries of each); one Unicode step of Strapi's normaliser (NFC) is not applied.
+token; filters `tenantKey` and `locale` eq, `query` contains, and `engineCopy:ne:strapi`, the counts without the part copied from
+Strapi; sorts `count` `results` `zeroCount` `lastAt` `query` `createdAt`), which is read-only here but for the copy of Strapi's counts
+(`POST /internal/records/search-stat/import`, below). Studio's search insights add these counts to the engine's per query
+(`webx-studio/lib/cms/stat-merge.ts`, the top 1000 queries of each, without the copied part while they read Strapi's own too); one
+Unicode step of Strapi's normaliser (NFC) is not applied.
 
 **The assistant** (a port of `strapi-cms/src/api/assist` and its retrieval and answer rules: `assist.rs`, `llm.rs`). `ask` answers a visitor's
 question (at most 400 characters; `locale` `en` or else `th`) **only from the workspace's own published content**: its pages (each
@@ -214,9 +216,12 @@ addresses, the same variable Strapi's CORS reads.
 | Route | Meaning |
 |---|---|
 | `GET /internal/records/consent-log?filter=tenantKey:eq:<key>&sort=createdAt:DESC` | list, as any records collection |
-| `GET /internal/consent/summary?tenant=<key>&from=<iso>&before=<iso>` | `{data: {total, accept, reject, custom}}` for one workspace (no `tenant`: all) and a creation window, from inclusive, before exclusive; counted as Strapi's analytics counts (an action containing `accept`, or `all`/`opt-in`, is an accept; containing `reject`, or `none`/`opt-out`, a reject; the rest custom) |
+| `GET /internal/consent/summary?tenant=<key>&from=<iso>&before=<iso>` | `{data: {total, accept, reject, custom}}` for one workspace (no `tenant`: all) and a creation window, from inclusive, before exclusive; counted as Strapi's analytics counts (an action containing `accept`, or `all`/`opt-in`, is an accept; containing `reject`, or `none`/`opt-out`, a reject; the rest custom); with `exceptEngineCopies=strapi`, without the rows marked as copies of Strapi's (any other value is a 400) |
+| `POST /internal/records/consent-log/import` body `[row, ...]` | the copy of Strapi's choices (below): each keeps its `documentId`, times and engine mark, and only what a visitor's choice keeps, cut at the same limits; answers `{added, skipped, refused: [{documentId, reason}]}`, a refused row being one a visitor's post would not have been taken with (no `action`, say) |
+| `PUT /internal/records/<collection>/<documentId>/engine-copy` body `{engine: "strapi"}`, `DELETE` the same | mark a row as a copy of one the engine still keeps (`engineCopy`), or take the mark off; any records collection; 400 for an engine other than `strapi`, 404 for no such row. Only this route and an import set the mark (a record's `PUT` leaves it as it is) |
+| `POST /internal/records/search-stat/import` body `[row, ...]` | the copy of Strapi's search counts (below), rows as Strapi's (`documentId, tenantKey, query, locale, count, results, zeroCount, lastAt, createdAt, updatedAt`); answers how many were `added`, `merged` (into a query already counted), `updated` (taken before, counted more since), `skipped` (taken before, nothing new), `rejected` (empty or like personal data) and `capped` (new to a workspace already at 20,000) |
 
-**Switching over.** Nothing is copied. Point public-site at this service with `PUBLIC_CONTROL_URL=https://control.example.go.th`
+**Switching over.** Nothing has to be copied. Point public-site at this service with `PUBLIC_CONTROL_URL=https://control.example.go.th`
 (its cookie banner, search reporter, forms with their captcha, site assistant, and the contact lookup then call here; unset, they call
 the CMS as before) and give Strapi and Studio the same
 `WEBX_CONTROL_URL` and `WEBX_CONTROL_SERVICE_TOKEN` they use for the audit log. Then **Studio's Cookie Consent page lists the
@@ -224,8 +229,25 @@ choices from both places** (`webx-studio/lib/cms/consent-merge.ts`: the control 
 workspace; a page may reach 1000 rows deep) and **Strapi's analytics dashboard and monthly report add this service's counts to
 its own** and read the audit log from here (`strapi-cms/src/utils/control-plane.ts`; an unreachable control plane is logged and
 left out). Old evidence therefore stays where it was and stays visible, and the public site can be switched at any moment. Studio
-cannot edit or delete a choice held here. Strapi's own copy of the table goes in C6, after an import (`records import` keeps the
-ids) and with the dual read turned off, or the migrated rows would be counted twice.
+cannot edit or delete a choice held here.
+
+**Copying Strapi's choices and search counts** here, for C6 (once Strapi has `WEBX_CONTROL_OWNS=1` its content-manager answers 410 for
+them, and Studio reads this service alone): after the public site posts here, with the same settings as the other types and `--dry-run` first,
+
+```sh
+node tools/migrate-records.mjs --types consent-log,search-stat
+```
+
+A cookie choice keeps its id and times (the import above). **Strapi keeps its rows, so each copy is marked as one** (`engineCopy:
+"strapi"`), and whoever reads both places leaves the marked rows out of this service's side: Strapi's analytics dashboard and monthly
+report (`exceptEngineCopies=strapi` on the summaries) and its form export (`filter=engineCopy:ne:strapi`), and Studio's Cookie Consent
+page while it also reads Strapi. With `WEBX_CONTROL_OWNS=1` Studio reads this service alone, copies included, and Strapi's analytics
+still counts its own table and this service's other rows; turned off again, each side counts what it took itself. So a choice is
+counted once before the switch, after it and after a rollback. Search counts are merged: each Strapi row is remembered with what it had
+counted (`search_stat_imports`), so a rerun adds only what that row counted since (run it again just before `WEBX_CONTROL_OWNS=1`); a
+query a visitor's search would not be counted with (empty, an e-mail address, a long number) is not taken, nor one new to a workspace
+that already keeps 20,000; the part of a query's counts that came from Strapi is kept apart, and the `engineCopy:ne:strapi` view
+(Studio's search insights while they read Strapi's own counts) leaves it out. `node tools/migrate-records-test.mjs` checks all of it.
 
 **Studio and Strapi's dashboards read the forms from here too, next to the engine's own** (nothing is copied, so the public site can be
 switched at any moment, as for the consent log): Studio's Forms inbox and the generic content screens list the submissions of both
@@ -233,8 +255,9 @@ places as one (`webx-studio/lib/cms/form-merge.ts`), scoped to the editor's work
 submission is read, changed and deleted where it lives, and an editor can change what an editor may (a stage, steps, notes) but not
 its reference, workspace or file. A file is shown with a `url` Studio serves (`/api/cms/forms-file/<id>`) after checking the
 editor's workspace and their role's permission to see that form; it is always a download. Strapi's analytics adds the counts here
-(`GET /internal/forms/summary?tenant=<key>&from=<iso>&before=<iso>`: `{data: {complaint, application, registration, contact-message}}`;
-no key needed, since no personal data is read) to its own, in the dashboard and in the monthly report. Studio's switch is the same
+(`GET /internal/forms/summary?tenant=<key>&from=<iso>&before=<iso>&exceptEngineCopies=strapi`: `{data: {complaint, application,
+registration, contact-message}}`, without the rows marked as copies of Strapi's, below; no key needed, since no personal data is read)
+to its own, in the dashboard and in the monthly report. Studio's switch is the same
 two variables as the audit log (`WEBX_CONTROL_URL`, `WEBX_CONTROL_SERVICE_TOKEN`).
 
 **Moving the old submissions** is optional (Studio and the dashboards read both places) and is for the day Strapi's copy is retired (C6):
@@ -249,7 +272,10 @@ workspace (a row with no tenant is reported, and filed under `--default-tenant` 
 application résumé from Strapi's uploads and stores it here (encrypted), and skips what is already here, so it can be run again.
 Strapi hands over the personal data decrypted and this service encrypts it again (a value already ciphertext under the key is kept).
 `--dry-run` writes nothing; `--move` deletes each row from Strapi once it is verified here (without it a migrated row would be listed
-twice by Studio until Strapi's copy is deleted). `node tools/migrate-forms-test.mjs` runs it against the real binary and a fake Strapi.
+twice by Studio until Strapi's copy is deleted). A copy whose row Strapi keeps is **marked as Strapi's** (`engineCopy: "strapi"`, the
+`engine-copy` route above; a rerun marks a copy made before the mark existed), so Strapi's analytics and export, which count Strapi's
+table, leave it out of this service's numbers and a submission is counted once; `--move` takes the mark off before it deletes Strapi's
+row, and from then on the row is counted here. `node tools/migrate-forms-test.mjs` runs it against the real binary and a fake Strapi.
 
 **Moving WordPress's old submissions** (decision D6: ORST's and the Royal Society's complaints, job applications and contact
 messages) is optional too, for the day WordPress's copies are retired:
@@ -277,7 +303,7 @@ workspace's reference prefix (`orst: ORST`, `royalsociety: RS`) and the `PUT /ad
 submissions; WordPress's application references read `<prefix>-APP-...` where new ones here read `<prefix>-JOB-...`.
 `node tools/migrate-wp-forms-test.mjs` runs it against the real binary and a fake WordPress.
 
-Strapi's own `console/export` still reads only Strapi's table.
+Strapi's `console/export` puts Strapi's rows and this service's in one sheet, the marked copies left out (`filter=engineCopy:ne:strapi`).
 
 ## Admin API
 
@@ -318,8 +344,10 @@ Strapi. To move the history first:
 STRAPI_URL=... STRAPI_ADMIN_EMAIL=... STRAPI_ADMIN_PASSWORD=... WEBX_CONTROL_URL=... WEBX_CONTROL_SERVICE_TOKEN=...   node tools/migrate-audit.mjs [--dry-run]
 ```
 
-`node tools/audit-test.mjs` checks the API on the real binary and runs Studio's
-adapter tests against it. The other bookkeeping types (custom roles, menu items, the tenant rows and so on)
+It reads Strapi's rows 200 at a time, oldest first, and can be run again (a row already here is skipped); a page Strapi or this
+service refuses stops it with exit code 1, saying which, and a rerun adds only what is still missing. `node tools/audit-test.mjs` checks the
+API on the real binary and runs Studio's adapter tests against it; `node tools/migrate-audit-test.mjs` runs the copy against the real
+binary and a fake Strapi. The other bookkeeping types (custom roles, menu items, the tenant rows and so on)
 are still in Strapi, except those under Records below.
 
 ## Records (C3, second part)
@@ -346,14 +374,18 @@ entry's review in its own workspace, and has the release scheduler read the due 
 Strapi, so they move once that lookup is served from here. To move the existing templates, threads, reviews and releases first:
 
 ```sh
-STRAPI_URL=... STRAPI_ADMIN_EMAIL=... STRAPI_ADMIN_PASSWORD=... WEBX_CONTROL_URL=... WEBX_CONTROL_SERVICE_TOKEN=...   node tools/migrate-records.mjs [--dry-run] [--default-tenant <key>]
+STRAPI_URL=... STRAPI_ADMIN_EMAIL=... STRAPI_ADMIN_PASSWORD=... WEBX_CONTROL_URL=... WEBX_CONTROL_SERVICE_TOKEN=...   node tools/migrate-records.mjs [--dry-run] [--default-tenant <key>] [--types <collection>,...]
 ```
 
 Run it before switching: a shared template (no workspace) that is only in Strapi is invisible once Studio reads here, and so is an
 existing thread (it would show as an empty list of conversations), review (a pending approval would vanish from the board and stop
 holding back its entry's publish) or release (a scheduled one would never run). A review or release gets its workspace's key by the tool asking Strapi for each
 workspace's rows (`/api/tenants/keys`); one no workspace reaches (made before rows were stamped) is reported and left in Strapi, or filed under `--default-tenant`.
-`node tools/migrate-records-test.mjs` runs it against the real binary and a fake Strapi.
+With `--types <collection>,...` it moves only the types named, among them those it moves only when named: C3's last types
+(`field-policy`, `menu-item`, `tenant`), the visitors' `consent-log` and `search-stat` (Visitors' routes, above) and the agent's
+`agent-schedule` (Job queue, below). It reads through Strapi's content-manager, which answers 410 for a type this service holds once
+Strapi has `WEBX_CONTROL_OWNS=1` (`strapi-cms/src/middlewares/control-owns.ts`): copy before that. `node tools/migrate-records-test.mjs`
+runs it against the real binary and a fake Strapi.
 
 ## Identity (C4, steps 1 to 4, and what Studio calls from steps 6 and 7)
 
@@ -544,21 +576,35 @@ Node's own crypto and the published keys chosen by `kid`.
 
 ```sh
 STRAPI_URL=... STRAPI_ADMIN_EMAIL=... STRAPI_ADMIN_PASSWORD=... WEBX_CONTROL_URL=... WEBX_CONTROL_ADMIN_TOKEN=... WEBX_CONTROL_SERVICE_TOKEN=... \
-WEBX_ENCRYPTION_KEY=<Studio's> node tools/migrate-users.mjs --dry-run [--promote <tenant>:<email> ...]
+WEBX_ENCRYPTION_KEY=<Studio's> [WORDPRESS_URL=<Studio's, ending in /wp-json> WP_USER=<an administrator> WP_APP_PASSWORD=<theirs>] \
+  node tools/migrate-users.mjs --dry-run [--promote <tenant>:<email> ...]
 ```
 
 It copies Strapi's admin users (workspaces from each tenant's `adminEmails`; base role from the Strapi role: Super Admin `admin`, Editor
 `editor`, Author `author`, anything else `viewer`; the custom role from `customRoleAssignments`; inactive or blocked is disabled; a super
 admin on no tenant becomes `superAdmin`), each workspace's sign-in settings as `legacy` (the SSO provider and client, the client secret
 decrypted with Studio's `WEBX_ENCRYPTION_KEY` and sealed here, the MFA requirement and its start) and the custom roles (control's copy of
-Strapi's workspaces' roles made the same as Strapi's, stale ones removed last). It speaks for Strapi's workspaces only: a person keeps the
-memberships of workspaces only control knows, and their custom roles are left alone. First it prints, per workspace, who keeps managing it
+Strapi's workspaces' roles made the same as Strapi's, stale ones removed last). It speaks for the workspaces in Strapi's registry: a
+person keeps the memberships of workspaces only control knows, and their custom roles are left alone. **A WordPress workspace's people**
+(ORST, the Royal Society) sign in to Studio today with their WordPress login and an application password, and are placed by the
+roster (`adminEmails`) that lists the e-mail WordPress gives for them; so with WordPress's settings (`WORDPRESS_URL`, `WP_USER`,
+`WP_APP_PASSWORD`, all three or none; an administrator's application password, as WordPress lists users' e-mail addresses and roles only
+to one) the copy reads WordPress's users and makes each one whose e-mail is on a WordPress workspace's roster a member of it, with
+the WordPress role: administrator `admin`, editor `editor`, author and contributor `author`, subscriber `viewer` (any other, or none,
+`viewer`, said). Service users (`svc-<key>`, `WORDPRESS_SCHEDULER_USERNAME`, `WEBX_WP_SERVICE_ACCOUNTS`) are skipped, and users on no
+WordPress workspace's roster are listed by name and not copied (a WordPress administrator among them, whom Studio lets in unscoped
+today, is not made a super admin: that is the operator's call). Someone with an account on both engines is one record, each workspace
+with its own engine's role (when only the Strapi account is inactive or blocked, the record keeps the WordPress workspaces, where they
+still sign in, and leaves out Strapi's); someone on a WordPress workspace's roster with only a Strapi account is not made a member of it (they cannot
+work in it today), and is said. Without WordPress's settings the WordPress workspaces are not spoken for: none of their memberships
+is decided, what control holds for them stays, and the copy says that their people were not copied. First it prints, per workspace, who keeps managing it
 and **who no longer does**: today every member may add people, change roles and SSO, custom role or not, and those without one also security
 and the agent's policy; here only an `admin` without a custom role may. It writes nothing and stops when a workspace would be left with no
 admin (name one with `--promote`), when a client secret cannot be carried, when control would refuse something (a workspace key, an
 address, a custom role's key), or when any workspace control knows already signs in through it. Today's SSO adds anyone the provider
 vouches for as Editor; control does not unless the workspace sets `allowJit`, and then only for people with no account yet. Its mapping
-is unit-tested (`node --test tools/users-map.test.mjs`) and `node tools/migrate-users-test.mjs` runs it against the real binary and a fake Strapi.
+is unit-tested (`node --test tools/users-map.test.mjs`) and `node tools/migrate-users-test.mjs` runs it against the real binary, a fake
+Strapi and a fake WordPress.
 
 **Not done yet, and the larger part of C4:** Studio's session trusting these tokens, with engines called by a service credential plus
 the acting editor (steps 6 and 7; step 5 put every engine call of Studio's behind one place, `webx-studio/lib/engineAuth.ts`); engines verifying them (steps 8 and 9); and the security review D10 and the plan
@@ -595,6 +641,33 @@ Recurring jobs, the store Studio's tick works against (port of `agent-schedules.
 | `GET /internal/schedules/due` | enabled schedules whose `nextRunAt` has come, soonest first (up to 50) |
 | `POST /internal/schedules/advance` `{documentId, expectedSeq, nextRunAt, job?, skipReason?, consecutiveFailures?, countedJobId?}` | compare-and-set on `runSeq`: moves to the next run and, with `job`, queues that occurrence in the same transaction (one job per `idempotencyKey`); answers `{ok, jobId, existing?}` |
 | `POST /internal/schedules/disable` `{documentId, expectedSeq, reason}` | turn off with a reason, if still enabled at that `runSeq` |
+| `POST /internal/schedules/import` body `[schedule, ...]` | migration: each keeps its `documentId`, `runSeq`, `nextRunAt`, whether it is on, its times and every other field (recurrence, template, the tick's bookkeeping); one already here is skipped, never overwritten; answers `{added, skipped}` |
+
+**Moving Strapi's schedules** (`node tools/migrate-records.mjs --types agent-schedule`, settings as for the other types). **Jobs are not
+copied**: a job leased from Strapi's queue cannot carry on here. The order: let Strapi's queue drain (nothing queued, running or paused
+that still matters), set Studio's `WEBX_CONTROL_QUEUE=1` (its tick and workers then use this service, and Strapi's schedules stop
+moving), then copy the schedules at once. A schedule that came due in between runs at the next tick here; none runs twice, because the
+copy is taken after Strapi stopped advancing them. `node tools/migrate-records-test.mjs` checks the copy (a rerun after a schedule
+changed here leaves it as it is).
+
+## Moving the engines' data here, in order
+
+Every tool has `--dry-run` and can be run again (what is here already is skipped); its settings are in its header and section above.
+
+1. **People**, while every workspace is `legacy` and before any switches (C4): `migrate-users.mjs`, with WordPress's settings so that
+   ORST's and the Royal Society's people come too, then `migrate-mfa.mjs`.
+2. **Bookkeeping**, before Studio gets `WEBX_CONTROL_URL` and `WEBX_CONTROL_SERVICE_TOKEN` (C3): `migrate-audit.mjs` and
+   `migrate-records.mjs` (templates, versions, threads, reviews, releases). Then C3's last types one at a time, each before its name
+   goes in `WEBX_CONTROL_HOLDS`: `migrate-records.mjs --types field-policy` (then `menu-item`, `tenant`).
+3. **The visitors' rows**, once the public site posts here (`PUBLIC_CONTROL_URL`, C5): `migrate-records.mjs --types
+   consent-log,search-stat`, and `migrate-forms.mjs` (Strapi) and `migrate-wp-forms.mjs` (WordPress). Until C6 they are optional,
+   since everything that reads them reads both places; a copy of a row Strapi keeps is marked and counted once (Visitors' routes,
+   above), though Studio's Forms inbox lists a submission copied without `--move` twice.
+4. **The job queue**: let Strapi's queue drain, set Studio's `WEBX_CONTROL_QUEUE=1`, and copy the schedules at once
+   (`migrate-records.mjs --types agent-schedule`). Jobs are not copied.
+5. **Just before `WEBX_CONTROL_OWNS=1`** (C6): run `migrate-records.mjs --types consent-log,search-stat` again, for what Strapi
+   counted after the first copy, and `migrate-forms.mjs` (`--move` when Strapi's copies are retired). From then on Strapi's
+   content-manager answers 410 for these types, so the tools cannot read them.
 
 ## Tests
 
@@ -606,10 +679,11 @@ node tools/visitors-test.mjs                               # the consent route: 
 node tools/forms-test.mjs                                  # the form inboxes: encryption at rest, references, tracking, captcha, attachments, mail over SMTP
 node tools/migrate-forms-test.mjs                          # moving Strapi's submissions and their files here, against a fake Strapi
 node tools/migrate-wp-forms-test.mjs                       # moving WordPress's submissions and their files here (personal data decrypted from its key), against a fake WordPress
-node tools/migrate-records-test.mjs                        # moving Strapi's templates, versions, threads, reviews (workspace key from the relation) and releases here
+node tools/migrate-records-test.mjs                        # moving Strapi's templates, versions, threads, reviews (workspace key from the relation) and releases here, and with --types its cookie choices (marked as copies), search counts (merged once) and schedules
+node tools/migrate-audit-test.mjs                          # moving Strapi's audit log here, page by page, against a fake Strapi
 node tools/identity-test.mjs                               # tokens, keys and rotation, the broker and engine credentials
 node tools/sessions-test.mjs                               # sign-in decisions, refresh and theft, ending sessions, workspace mode, roles, the client secret
-node tools/migrate-users-test.mjs                          # copying Strapi's users, sign-in settings and custom roles here, against a fake Strapi
+node tools/migrate-users-test.mjs                          # copying Strapi's users, sign-in settings and custom roles, and WordPress's people, here, against a fake Strapi and a fake WordPress
 node tools/mfa-test.mjs                                    # the second factor: enroll scope, codes at sign-in, replay, lock, recovery codes, copying Studio's
 node tools/assist-test.mjs                                 # the assistant: retrieval, answers with sources, the model's failures, simplify/translate/find
 node tools/copy-db-test.mjs                                # a SQLite deployment copied into Postgres answers the same (needs WEBX_TEST_DATABASE_URL)
