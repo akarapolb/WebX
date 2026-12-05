@@ -127,7 +127,9 @@ const strapi = new Service("strapi", {
   },
   cleared: STRAPI_SWITCHES,
   ready: () => answers(`${STRAPI}/api/tenants/keys`, (s) => s === 200),
-  readyTimeoutMs: 20 * 60_000,
+  // a fresh database's first start makes every table and seeds four workspaces: under a minute in CI, a quarter of an hour or
+  // more on a busy Windows machine
+  readyTimeoutMs: 40 * 60_000,
   logDir: LOGS,
 });
 const control = new Service("control", {
@@ -146,7 +148,9 @@ const control = new Service("control", {
 });
 const studio = new Service("studio", {
   cmd: process.execPath,
-  args: [join(ROOT, "webx-studio", "node_modules", "next", "dist", "bin", "next"), "dev", "-p", String(PORT.studio), "-H", LISTEN === "0.0.0.0" ? "0.0.0.0" : "localhost"],
+  // In CI no -H: next dev then listens on every address (the WordPress container reaches it) and still makes its own addresses with
+  // localhost, where -H 0.0.0.0 would put 0.0.0.0 in them (the sign-in callbacks, whose cookies are localhost's)
+  args: [join(ROOT, "webx-studio", "node_modules", "next", "dist", "bin", "next"), "dev", "-p", String(PORT.studio), ...(LISTEN === "0.0.0.0" ? [] : ["-H", "localhost"])],
   cwd: join(ROOT, "webx-studio"),
   baseEnv: {
     NEXT_DIST_DIR: ".next-rehearsal", NEXT_TELEMETRY_DISABLED: "1",
