@@ -466,9 +466,30 @@ export async function seedCmsCore(strapi: any) {
     strapi.log.info(`[seed] menu-items created (${items.length})`);
   }
 
-  // backfill slug (บทความเดิม seed มาไม่มี slug) + 4.2 Tags
-  const arts = await strapi.db.query("api::article.article")
+  // 4.3 related articles: once, while no article of the workspace relates to another, and before the slugs and tags below.
+  // Publishing makes the published version anew from the draft, and the backfill writes slugs and tags to the published version
+  // alone (past the slug field's own check: they keep Thai letters), so the two articles published here get theirs on this start.
+  // (Asking the first article alone linked two more on every start: a published version made anew has a higher id, so the next
+  // start's first article was another one, with none; and those two lost their slugs, made again from the new id, so their
+  // addresses changed with every restart.)
+  const publishedArticles = () => strapi.db.query("api::article.article")
     .findMany({ where: { tenant: dgaId, publishedAt: { $notNull: true } }, select: ["id", "documentId", "title", "categoryLabel", "tags", "slug"], orderBy: { id: "asc" }, limit: 30 });
+  const firstArts = await publishedArticles();
+  if (firstArts.length >= 3) {
+    const linked = await strapi.db.query("api::article.article")
+      .findMany({ where: { tenant: dgaId }, select: ["id"], populate: { related: { select: ["id"] } }, limit: 500 });
+    if (!linked.some((x: any) => x.related && x.related.length)) {
+      const [a0, a1, a2] = firstArts;
+      await strapi.documents("api::article.article").update({ documentId: a0.documentId, data: { related: [a1.documentId, a2.documentId] } });
+      await strapi.documents("api::article.article").publish({ documentId: a0.documentId });
+      await strapi.documents("api::article.article").update({ documentId: a1.documentId, data: { related: [a0.documentId, a2.documentId] } });
+      await strapi.documents("api::article.article").publish({ documentId: a1.documentId });
+      strapi.log.info("[seed] related articles linked");
+    }
+  }
+
+  // backfill slug (บทความเดิม seed มาไม่มี slug) + 4.2 Tags
+  const arts = await publishedArticles();
   const slugify = (s: string, id: number) => {
     const base = String(s || "").trim().toLowerCase().replace(/[^\w฀-๿]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 70);
     return base ? base + "-" + id : "article-" + id;
@@ -492,16 +513,6 @@ export async function seedCmsCore(strapi: any) {
   for (const b of blogsNoSlug) await strapi.db.query("api::blog.blog").update({ where: { id: b.id }, data: { slug: slugify(b.title, b.id) } });
   if (blogsNoSlug.length) strapi.log.info(`[seed] slugs backfilled on ${blogsNoSlug.length} blogs`);
 
-  if (arts.length >= 3) {
-    const first = await strapi.db.query("api::article.article").findOne({ where: { id: arts[0].id }, populate: { related: true } });
-    if (!first?.related || !first.related.length) {
-      await strapi.documents("api::article.article").update({ documentId: arts[0].documentId, data: { related: [arts[1].documentId, arts[2].documentId] } });
-      await strapi.documents("api::article.article").publish({ documentId: arts[0].documentId });
-      await strapi.documents("api::article.article").update({ documentId: arts[1].documentId, data: { related: [arts[0].documentId, arts[2].documentId] } });
-      await strapi.documents("api::article.article").publish({ documentId: arts[1].documentId });
-      strapi.log.info("[seed] related articles linked");
-    }
-  }
 }
 
 /* ---------- Enrich Group B: แนบรูปให้ gallery + thumbnail/YouTube ให้ video (เดโมจริง) ---------- */
