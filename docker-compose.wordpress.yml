@@ -63,6 +63,9 @@ services:
       WEBX_CONTROL_ENGINE_TOKEN: ${WEBX_CONTROL_ENGINE_TOKEN:-}
       WORDPRESS_SCHEDULER_USERNAME: wpadmin
       WEBX_SERVICE_ACCOUNTS: ${WEBX_SERVICE_ACCOUNTS:-}
+      # C6 (mu-plugins/public-forms-api.php): 1 once webx-control keeps the visitors' forms alone; WordPress's own form routes and
+      # captcha then answer 410 Gone. Unset (the default): as before. e2e/migration/rehearse.mjs turns it on and off again.
+      WEBX_CONTROL_OWNS: ${WEBX_CONTROL_OWNS:-}
       # mu-plugins/webx-blocks-sync.php's own outbound call, once a native
       # Gutenberg save has synced page.acf.blocks — triggers the same
       # debounced public-site rebuild governance.ts's doPublish() already

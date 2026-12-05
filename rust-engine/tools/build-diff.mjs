@@ -5,9 +5,11 @@
 //
 //   node tools/build-diff.mjs <strapi-export-dir> <engine-export-dir> [--only dgahub]
 //
-// The only allowed difference is Next's build id (a random folder name under
-// _next/static/ that also appears inside pages); it is replaced by BUILD_ID on
-// both sides before comparing. Everything else (HTML, RSC .txt payloads,
+// The only allowed differences are Next's build id (a random folder name under
+// _next/static/ that also appears inside pages), replaced by BUILD_ID on both
+// sides before comparing, and an events feed's DTSTAMP (public-site/lib/ics.ts:
+// RFC 5545's "when this was written", the build's own time, so two builds of
+// the same events differ there and nowhere else). Everything else (HTML, RSC .txt payloads,
 // search-index.json, sitemap.xml, /data/*.json and .csv, JS chunks) must be
 // byte-identical. --only limits the check to one tenant's pages (TH + EN) plus
 // shared assets. Exit 1 on any difference.
@@ -29,6 +31,8 @@ function buildIds(dir) {
   return [...new Set([page, folder].filter(Boolean))];
 }
 const unId = (t, ids) => ids.reduce((s, id) => s.split(id).join("BUILD_ID"), t);
+// orst/events.ics, royalsociety/events.ics: the feed's DTSTAMP lines are the build's time (never folded: 24 characters)
+const unStamped = (k, t) => (k.endsWith(".ics") ? t.replace(/^DTSTAMP:\d{8}T\d{6}Z(?=\r?$)/gm, "DTSTAMP:BUILD_TIME") : t);
 
 function walk(dir, out = []) {
   for (const n of readdirSync(dir)) {
@@ -105,8 +109,8 @@ for (const [k, x] of A) {
   if (!y) continue;
   const ca = readFileSync(x.f), cb = readFileSync(y.f);
   if (ca.equals(cb)) { same++; continue; }
-  const ta = unId(ca.toString("latin1"), x.ids);
-  const tb = unId(cb.toString("latin1"), y.ids);
+  const ta = unStamped(k, unId(ca.toString("latin1"), x.ids));
+  const tb = unStamped(k, unId(cb.toString("latin1"), y.ids));
   if (ta === tb) { same++; continue; }
   if (/\.(html|txt)$/.test(k) && rscEqual(k, ta, tb)) { flightOrder++; continue; }
   let i = 0;

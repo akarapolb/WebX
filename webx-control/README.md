@@ -383,7 +383,9 @@ holding back its entry's publish) or release (a scheduled one would never run). 
 workspace's rows (`/api/tenants/keys`); one no workspace reaches (made before rows were stamped) is reported and left in Strapi, or filed under `--default-tenant`.
 With `--types <collection>,...` it moves only the types named, among them those it moves only when named: C3's last types
 (`field-policy`, `menu-item`, `tenant`), the visitors' `consent-log` and `search-stat` (Visitors' routes, above) and the agent's
-`agent-schedule` (Job queue, below). It reads through Strapi's content-manager, which answers 410 for a type this service holds once
+`agent-schedule` (Job queue, below). A menu item is copied as the public sites show it: its published version, or its draft if it
+was never published. Changes in a draft that are not published yet are not copied, and the tool says how many items have them, so
+publish or discard those first. It reads through Strapi's content-manager, which answers 410 for a type this service holds once
 Strapi has `WEBX_CONTROL_OWNS=1` (`strapi-cms/src/middlewares/control-owns.ts`): copy before that. `node tools/migrate-records-test.mjs`
 runs it against the real binary and a fake Strapi.
 
@@ -659,15 +661,21 @@ Every tool has `--dry-run` and can be run again (what is here already is skipped
 2. **Bookkeeping**, before Studio gets `WEBX_CONTROL_URL` and `WEBX_CONTROL_SERVICE_TOKEN` (C3): `migrate-audit.mjs` and
    `migrate-records.mjs` (templates, versions, threads, reviews, releases). Then C3's last types one at a time, each before its name
    goes in `WEBX_CONTROL_HOLDS`: `migrate-records.mjs --types field-policy` (then `menu-item`, `tenant`).
-3. **The visitors' rows**, once the public site posts here (`PUBLIC_CONTROL_URL`, C5): `migrate-records.mjs --types
-   consent-log,search-stat`, and `migrate-forms.mjs` (Strapi) and `migrate-wp-forms.mjs` (WordPress). Until C6 they are optional,
-   since everything that reads them reads both places; a copy of a row Strapi keeps is marked and counted once (Visitors' routes,
-   above), though Studio's Forms inbox lists a submission copied without `--move` twice.
-4. **The job queue**: let Strapi's queue drain, set Studio's `WEBX_CONTROL_QUEUE=1`, and copy the schedules at once
+3. **The form submissions**, just before the public site posts here (`PUBLIC_CONTROL_URL`, C5), with the form handlers paused:
+   `migrate-forms.mjs --move` (Strapi) and `migrate-wp-forms.mjs --move` (WordPress), each run twice (the second finds none left).
+   Moved, not copied: people work on a submission (its stage, its notes), and a copy run again never refreshes one, so it is never left
+   in two places that can both change. Moved first, this service holds every old reference before it gives out a new one (references
+   are random, and unique per form type here).
+4. **Cookie choices and search statistics**, once the public site posts here: `migrate-records.mjs --types consent-log,search-stat`.
+   A copy of a row Strapi keeps is marked and counted once (Visitors' routes, above).
+5. **The job queue**: let Strapi's queue drain, set Studio's `WEBX_CONTROL_QUEUE=1`, and copy the schedules at once
    (`migrate-records.mjs --types agent-schedule`). Jobs are not copied.
-5. **Just before `WEBX_CONTROL_OWNS=1`** (C6): run `migrate-records.mjs --types consent-log,search-stat` again, for what Strapi
-   counted after the first copy, and `migrate-forms.mjs` (`--move` when Strapi's copies are retired). From then on Strapi's
+6. **Just before `WEBX_CONTROL_OWNS=1`** (C6): run `migrate-records.mjs --types consent-log,search-stat`, `migrate-forms.mjs --move` and
+   `migrate-wp-forms.mjs --move` again, for what pages from before the switch still sent the engines. From then on Strapi's
    content-manager answers 410 for these types, so the tools cannot read them.
+
+The order with the commands, checks and ways back is [docs/migration-runbook.md](../docs/migration-runbook.md); `e2e/migration/rehearse.mjs`
+(CI job `e2e-migration`) runs it end to end.
 
 ## Tests
 

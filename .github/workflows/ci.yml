@@ -859,3 +859,93 @@ jobs:
             e2e/playwright-report
             e2e/test-results
           retention-days: 7
+
+  # The migration rehearsal (docs/migration-runbook.md): the four workspaces moved from the old layout, where Strapi and WordPress
+  # keep people, sign-in, bookkeeping and visitors' records, to webx-control, on throwaway copies, in the operator's order. Each
+  # phase: a dry run, the copy, the copy again (it must add nothing), what webx-control holds compared with what the old side held,
+  # the switch on, checks through it, the rollback, and on again; the public site is built where a phase could change it and
+  # compared with the build from before the move. e2e/migration/rehearse.mjs starts and restarts Strapi, webx-control and Studio
+  # itself, and WordPress through compose; its report is this job's summary.
+  e2e-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150 # a fresh Strapi seeds for minutes, and the public site is built six times
+    env:
+      WP_COMPOSE: docker compose -f docker-compose.wordpress.yml
+      # what the WordPress container is started with; the rehearsal gives Strapi and Studio the same
+      STRAPI_INTERNAL_SECRET: ci-internal-secret-${{ github.run_id }}
+      WEBX_SCHEDULER_SECRET: ci-scheduler-secret-${{ github.run_id }}
+      WP_DEV_ADMIN_PASSWORD: ci-wp-admin-pw-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start WordPress (MySQL, the WebX image, wp-cli running wordpress/bootstrap.sh), with the old settings
+        run: $WP_COMPOSE up -d --build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            strapi-cms/package-lock.json
+            webx-studio/package-lock.json
+            public-site/package-lock.json
+            e2e/package-lock.json
+      - name: Install Strapi, Studio, the public site and the e2e tools, side by side
+        run: |
+          pids=()
+          for d in strapi-cms webx-studio public-site e2e; do
+            (cd "$d" && npm ci > "/tmp/npm-ci-$d.log" 2>&1) & pids+=($!)
+          done
+          status=0
+          for p in "${pids[@]}"; do wait "$p" || status=1; done
+          if [ "$status" != 0 ]; then tail -n 40 /tmp/npm-ci-*.log; exit 1; fi
+      - name: Build webx-control
+        working-directory: webx-control
+        run: cargo build --release --locked
+      - name: Wait for wp-cli's bootstrap; the WordPress people the rehearsal moves; application passwords
+        run: |
+          for i in $(seq 1 60); do
+            if $WP_COMPOSE logs wp-cli 2>/dev/null | grep -q '\[wp-bootstrap\] done'; then break; fi
+            if [ "$i" = 60 ]; then echo "the bootstrap did not finish"; $WP_COMPOSE logs --tail 80; exit 1; fi
+            sleep 5
+          done
+          wp() { $WP_COMPOSE exec -T -e WP_ALLOW_HTTP_APP_PASSWORDS=1 wp-cli wp --path=/var/www/html "$@"; }
+          pw=$(wp user application-password create wpadmin rehearsal --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_ADMIN_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
+          # ORST's and the Royal Society's people. Strapi's seed puts <t>-editor on its workspace's roster; seed-old-state.mjs
+          # adds the admin, author, contributor and subscriber; the outsider stays off every roster
+          for t in orst royalsociety; do
+            for r in admin:administrator editor:editor author:author contributor:contributor subscriber:subscriber outsider:editor; do
+              login="$t-${r%%:*}"
+              wp user create "$login" "$login@$t.local" --role="${r#*:}" --user_pass="ci-wp-$login-${{ github.run_id }}" --porcelain
+            done
+          done
+          pw=$(wp user application-password create orst-editor rehearsal --porcelain | tr -d '\r\n')
+          echo "::add-mask::$pw"
+          echo "WP_ORST_EDITOR_APP_PASSWORD=$pw" >> "$GITHUB_ENV"
+      - name: ORST's and the Royal Society's content in WordPress, in DEPLOY.md's order
+        env:
+          WORDPRESS_URL: http://localhost:8081/wp-json
+          WORDPRESS_SCHEDULER_USERNAME: wpadmin
+          WORDPRESS_SCHEDULER_APP_PASSWORD: ${{ env.WP_ADMIN_APP_PASSWORD }}
+        run: |
+          for s in tenants orst-layout royalsociety-layout orst-sources events members royalsociety-documents about-content \
+                   event-calendar-blocks member-directory-blocks en-content-blocks public-forms; do
+            echo "::group::wordpress/seed-$s.mjs"
+            node "wordpress/seed-$s.mjs"
+            echo "::endgroup::"
+          done
+      - name: The rehearsal, phase by phase
+        env:
+          WORDPRESS_URL: http://localhost:8081/wp-json
+          WP_ADMIN_USER: wpadmin
+          # WP_ADMIN_APP_PASSWORD and WP_ORST_EDITOR_APP_PASSWORD come from $GITHUB_ENV (the step above)
+        run: node e2e/migration/rehearse.mjs --out "$RUNNER_TEMP/rehearsal" --stand-in-hub
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-migration-report
+          path: |
+            ${{ runner.temp }}/rehearsal/report.md
+            ${{ runner.temp }}/rehearsal/inventory-before.redacted.json
+            ${{ runner.temp }}/rehearsal/logs
+          retention-days: 14

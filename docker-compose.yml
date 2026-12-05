@@ -94,6 +94,21 @@ services:
       # env-var names on three services, intentional — see internal.ts's
       # own comment).
       WEBX_INTERNAL_SECRET: ${STRAPI_INTERNAL_SECRET:?set STRAPI_INTERNAL_SECRET}
+      # webx-control, turned on phase by phase (docs/migration-runbook.md); each is off while empty. WEBX_CONTROL_URL with
+      # WEBX_CONTROL_SERVICE_TOKEN: Strapi's dashboards read webx-control's records too (C3, C5). WEBX_STRAPI_CONTROL_ENGINE_TOKEN
+      # (the value of webx-control's WEBX_CONTROL_ENGINE_TOKEN, under a name of its own so the operator decides when Strapi gets it):
+      # Strapi checks webx-control's acting token (C4 step 8) and reads held field policies from it. WEBX_CONTROL_HOLDS: Studio's
+      # value. WEBX_CONTROL_OWNS=1: the moved types answer 410 (C6). WEBX_LEGACY_SIGN_IN=off: the old sign-in retired (C4 step 11).
+      # WEBX_LEGACY_ACTING=1 believes the old acting headers everywhere again (step 8's rollback). WEBX_SERVICE_ACCOUNTS: more
+      # service accounts' e-mails, comma-separated.
+      WEBX_CONTROL_URL: ${WEBX_CONTROL_URL:-}
+      WEBX_CONTROL_SERVICE_TOKEN: ${WEBX_CONTROL_SERVICE_TOKEN:-}
+      WEBX_CONTROL_ENGINE_TOKEN: ${WEBX_STRAPI_CONTROL_ENGINE_TOKEN:-}
+      WEBX_CONTROL_HOLDS: ${WEBX_CONTROL_HOLDS:-}
+      WEBX_CONTROL_OWNS: ${WEBX_CONTROL_OWNS:-}
+      WEBX_LEGACY_SIGN_IN: ${WEBX_LEGACY_SIGN_IN:-}
+      WEBX_LEGACY_ACTING: ${WEBX_LEGACY_ACTING:-}
+      WEBX_SERVICE_ACCOUNTS: ${WEBX_SERVICE_ACCOUNTS:-}
     volumes:
       - strapi-uploads:/app/public/uploads
     ports:
@@ -162,6 +177,25 @@ services:
       AGENT_WORKER_ENABLED: ${AGENT_WORKER_ENABLED:-1}
       AGENT_WORKER_CONCURRENCY: ${AGENT_WORKER_CONCURRENCY:-3}
       AGENT_SLICE_TURNS: ${AGENT_SLICE_TURNS:-8}
+      # webx-control, turned on phase by phase (docs/migration-runbook.md); each is off while empty. WEBX_CONTROL_URL with
+      # WEBX_CONTROL_SERVICE_TOKEN: the audit log and the bookkeeping and visitors' records go to webx-control (C3, C5).
+      # WEBX_CONTROL_HOLDS: field-policy, menu-item, tenant (C3). WEBX_CONTROL_QUEUE=1: the job queue (C5). WEBX_CONTROL_REBUILDS=1:
+      # rebuilds asked through webx-control. WEBX_CONTROL_IDENTITY both|control with WEBX_CONTROL_AUTH_TOKEN: sign-in through
+      # webx-control (C4 steps 6, 7). WEBX_ENGINE_CHECKS_ACTING=1, WEBX_WORDPRESS_CHECKS_ACTING=1, WEBX_RUST_CHECKS_ACTING=1: the
+      # operator saying that engine checks webx-control's acting token (steps 8, 9). WEBX_CONTROL_OWNS=1 (C6).
+      # WEBX_LEGACY_SIGN_IN=off (step 11).
+      WEBX_CONTROL_URL: ${WEBX_CONTROL_URL:-}
+      WEBX_CONTROL_SERVICE_TOKEN: ${WEBX_CONTROL_SERVICE_TOKEN:-}
+      WEBX_CONTROL_AUTH_TOKEN: ${WEBX_CONTROL_AUTH_TOKEN:-}
+      WEBX_CONTROL_HOLDS: ${WEBX_CONTROL_HOLDS:-}
+      WEBX_CONTROL_QUEUE: ${WEBX_CONTROL_QUEUE:-}
+      WEBX_CONTROL_REBUILDS: ${WEBX_CONTROL_REBUILDS:-}
+      WEBX_CONTROL_IDENTITY: ${WEBX_CONTROL_IDENTITY:-}
+      WEBX_ENGINE_CHECKS_ACTING: ${WEBX_ENGINE_CHECKS_ACTING:-}
+      WEBX_WORDPRESS_CHECKS_ACTING: ${WEBX_WORDPRESS_CHECKS_ACTING:-}
+      WEBX_RUST_CHECKS_ACTING: ${WEBX_RUST_CHECKS_ACTING:-}
+      WEBX_CONTROL_OWNS: ${WEBX_CONTROL_OWNS:-}
+      WEBX_LEGACY_SIGN_IN: ${WEBX_LEGACY_SIGN_IN:-}
     # On stop, running job slices finish their current turn and go back to the
     # queue (the worker waits up to 20s); anything slower is reclaimed after
     # its lease expires.
@@ -322,6 +356,9 @@ services:
       WEBX_CONTROL_ENGINE_TOKEN: ${WEBX_WP_CONTROL_ENGINE_TOKEN:-}
       WORDPRESS_SCHEDULER_USERNAME: ${WORDPRESS_SCHEDULER_USERNAME:-}
       WEBX_SERVICE_ACCOUNTS: ${WEBX_WP_SERVICE_ACCOUNTS:-}
+      # C6 (mu-plugins/public-forms-api.php): 1 once webx-control keeps the visitors' forms alone (docs/migration-runbook.md); WordPress's
+      # own form routes and captcha then answer 410 Gone, as Strapi's do with the same switch. Empty: as before.
+      WEBX_CONTROL_OWNS: ${WEBX_CONTROL_OWNS:-}
     volumes:
       - wp-content-data:/var/www/html
     ports:

@@ -1,0 +1,2 @@
+# seed-old-state.mjs's inventory: it holds throwaway test secrets (an authenticator secret, an SSO client secret)
+inventory*.json
