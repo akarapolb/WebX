@@ -6,8 +6,11 @@
 // `controlQueuePath` below.
 //
 // Switched on by WEBX_CONTROL_QUEUE=1 together with WEBX_CONTROL_URL and
-// WEBX_CONTROL_SERVICE_TOKEN. It is its own switch because it moves live work: jobs and
-// schedules already in Strapi are not copied, so turn it on when none are running.
+// WEBX_CONTROL_SERVICE_TOKEN. It is its own switch because it moves live work: jobs in
+// Strapi are not copied, so turn it on once Strapi's queue has drained (nothing queued,
+// running or paused that still matters), and copy the schedules right after it
+// (webx-control/tools/migrate-records.mjs --types agent-schedule): from the switch on the
+// tick reads webx-control and Strapi's schedules stop moving, so none runs twice.
 //
 // No "server-only" import: it is plain fetch, so tests can load it.
 import type { CmsAdapter, EntryList, EntryQuery } from "./types";
