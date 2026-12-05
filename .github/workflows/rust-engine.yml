@@ -182,6 +182,8 @@ jobs:
       # C3: the audit log in the control plane, and Studio's adapter for it
       - name: Audit log in webx-control
         run: node webx-control/tools/audit-test.mjs
+      - name: Moving Strapi's audit log into webx-control
+        run: node webx-control/tools/migrate-audit-test.mjs
       # C4: users, memberships and signed tokens an engine can verify
       - name: Identity in webx-control
         run: node webx-control/tools/identity-test.mjs
@@ -199,7 +201,8 @@ jobs:
         run: node webx-control/tools/migrate-forms-test.mjs
       - name: Moving WordPress's form submissions into webx-control
         run: node webx-control/tools/migrate-wp-forms-test.mjs
-      - name: Moving Strapi's templates, versions, threads, reviews and releases into webx-control
+      # C3's records, and C5's cookie choices, search statistics and schedules (--types)
+      - name: Moving Strapi's templates, versions, threads, reviews, releases, cookie choices, search statistics and schedules into webx-control
         run: node webx-control/tools/migrate-records-test.mjs
       # C6: the public sites' rebuild trigger, with a fake build hook (src/rebuilds.rs)
       - name: The rebuild trigger in webx-control
@@ -247,6 +250,7 @@ jobs:
         run: |
           node webx-control/tools/parity-test.mjs --reference http://localhost:1337
           node webx-control/tools/audit-test.mjs
+          node webx-control/tools/migrate-audit-test.mjs
           node webx-control/tools/identity-test.mjs
           node webx-control/tools/sessions-test.mjs
           node webx-control/tools/jobs-test.mjs
